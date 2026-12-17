@@ -1,6 +1,8 @@
 //! Tokens for agents. A signed-in user issues one from the browser and pastes it
 //! into an agent's prompt. It acts as that user, but only on route rules: it can
-//! read the snapshot, add rules and revoke them, and nothing else.
+//! read the snapshot, add rules and revoke them. An administrator's token may
+//! also change the settings, so an agent can finish a deployment; it still
+//! cannot manage users, devices or tokens.
 use crate::{
     auth::{Viewer, digest},
     console::{Api, Error},
@@ -27,8 +29,8 @@ pub fn routes() -> Router<SqlitePool> {
         .route("/api/v1/agent-tokens/revoke", post(revoke))
 }
 
-/// The only requests an agent token may make.
-pub fn allowed(method: &Method, path: &str) -> bool {
+/// The only requests an agent token may make. `admin` is the owner's current role.
+pub fn allowed(method: &Method, path: &str, admin: bool) -> bool {
     let revoke = path
         .strip_prefix("/api/v1/applications/")
         .and_then(|rest| rest.strip_suffix("/revoke"))
@@ -36,6 +38,7 @@ pub fn allowed(method: &Method, path: &str) -> bool {
     match *method {
         Method::GET => path == "/api/v1/console",
         Method::POST => path == "/api/v1/applications" || revoke,
+        Method::PUT => admin && path == "/api/v1/settings",
         _ => false,
     }
 }
@@ -99,26 +102,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tokens_reach_route_rules_only() {
-        for (method, path) in [
-            (Method::GET, "/api/v1/console"),
-            (Method::POST, "/api/v1/applications"),
-            (Method::POST, "/api/v1/applications/12/revoke"),
-        ] {
-            assert!(allowed(&method, path), "{method} {path}");
-        }
-        for (method, path) in [
-            (Method::PUT, "/api/v1/settings"),
-            (Method::PUT, "/api/v1/users/2/status"),
-            (Method::POST, "/api/v1/agent-tokens"),
-            (Method::POST, "/api/v1/agent-tokens/revoke"),
-            (Method::POST, "/api/v1/devices/approve"),
-            (Method::POST, "/api/v1/applications//revoke"),
-            (Method::POST, "/api/v1/applications/1x/revoke"),
-            (Method::GET, "/api/v1/overview"),
-            (Method::POST, "/api/v1/console"),
-        ] {
-            assert!(!allowed(&method, path), "{method} {path}");
+    fn tokens_reach_route_rules_and_admins_also_settings() {
+        for admin in [false, true] {
+            for (method, path) in [
+                (Method::GET, "/api/v1/console"),
+                (Method::POST, "/api/v1/applications"),
+                (Method::POST, "/api/v1/applications/12/revoke"),
+            ] {
+                assert!(allowed(&method, path, admin), "{method} {path}");
+            }
+            for (method, path) in [
+                (Method::PUT, "/api/v1/users/2/status"),
+                (Method::POST, "/api/v1/agent-tokens"),
+                (Method::POST, "/api/v1/agent-tokens/revoke"),
+                (Method::POST, "/api/v1/devices/approve"),
+                (Method::POST, "/api/v1/applications//revoke"),
+                (Method::POST, "/api/v1/applications/1x/revoke"),
+                (Method::GET, "/api/v1/overview"),
+                (Method::POST, "/api/v1/console"),
+                (Method::POST, "/api/v1/settings"),
+            ] {
+                assert!(!allowed(&method, path, admin), "{method} {path}");
+            }
+            assert_eq!(allowed(&Method::PUT, "/api/v1/settings", admin), admin);
         }
     }
 }

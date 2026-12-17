@@ -39,6 +39,31 @@ curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -X POST "$BASE/api/v1/application
 | `forbidden`                     | 缺少请求头，或口令不能调用这个接口                                   |
 | `tokenInvalid`                  | 口令无效或已过期，请用户重新复制提示词                               |
 | `loginRequired`                 | 服务启用了登录，请求没有带口令                                       |
+| `invalidGateway`                | 出口地址或公钥格式不对，或只填了其中一项                             |
+| `invalidSettings`               | 其他设置超出范围                                                     |
+
+## 部署与升级
+
+只有管理员的口令能改设置，用户是管理员时才做这一部分。命令在 Outpost 服务器上运行：运行前把命令告诉用户，用户确认后再执行。`/etc/outpost` 里的密钥不要打印、复制或写进其他文件。
+
+1. 安装或升级控制台和出口服务：
+
+   ```sh
+   curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install-server.sh | sudo sh
+   ```
+
+2. 第一次安装后，向用户要 SSO 的签发方地址、客户端 ID 和控制台地址，填进 `/etc/outpost/server.env`。客户端密钥请用户自己写进 `/etc/outpost/oidc.secret`（权限 600）。SSO 应用的回调地址是控制台地址加 `/auth/callback`。然后再运行一次第 1 步。
+3. 控制台只监听 `127.0.0.1:8700`，需要 Nginx 或 Caddy 把控制台地址转发过去，读取超时 30 秒以上；服务器要放行 UDP 51820。改代理和防火墙前先问用户。
+4. 第 1 步最后会打印出口公钥。读快照里的 `settings`，只改 `gateway_endpoint`（`服务器地址:51820`）和 `gateway_public_key`，整份写回：
+
+   ```sh
+   curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -H 'Content-Type: application/json' -X PUT "$BASE/api/v1/settings" -d '<快照里的 settings，改好这两项>'
+   ```
+
+   成功返回 204。`stale` 表示设置刚被改过，重新读快照再改。
+5. 检查：`systemctl status outpost-server outpost-gateway`、`journalctl -u outpost-server -n 50`、`curl -fsS http://127.0.0.1:8700/healthz`。
+
+管理员名单在 `/etc/outpost/server.env` 的 `OUTPOST_OIDC_ADMIN_SUBJECTS`，改完运行 `sudo systemctl restart outpost-server`。
 
 ## 客户端
 

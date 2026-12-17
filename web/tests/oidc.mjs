@@ -164,6 +164,7 @@ try {
   assert(prompt.includes("'op_test'"), prompt);
   assert(prompt.includes("Authorization: Bearer"), prompt);
   assert(prompt.includes(origin + "/agent.md"), prompt);
+  assert(!prompt.includes("部署与升级"), prompt);
   await page.goto(origin + "/#/");
   await button("查看当前账号").click();
   await page.getByText("普通用户").waitFor();
@@ -186,6 +187,15 @@ try {
   );
   await page.getByRole("heading", { name: "安装客户端" }).waitFor();
   await fits();
+  // An administrator's prompt adds deployment and the settings.
+  await page
+    .getByText("部署和升级服务端，在服务器上运行命令前先问你")
+    .waitFor();
+  await button("复制 AI 提示词").click();
+  await page.getByText("已复制（8 小时内有效）").waitFor();
+  const adminPrompt = await page.evaluate(() => navigator.clipboard.readText());
+  assert(adminPrompt.includes("「部署与升级」"), adminPrompt);
+  assert(adminPrompt.includes("修改控制台设置"), adminPrompt);
   await page.goto(origin + "/#/");
   await page.getByText("暂无路由规则").waitFor();
   assert.equal(await button("192.0.2.0/24").count(), 0);

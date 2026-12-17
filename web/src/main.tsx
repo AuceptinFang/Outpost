@@ -372,7 +372,11 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       sidebar={<Navigation pages={pages} />}
       header={
         <DashboardHeader>
-          <CopyPrompt local={viewer.local} className="hidden sm:inline-flex" />
+          <CopyPrompt
+            local={viewer.local}
+            admin={viewer.admin}
+            className="hidden sm:inline-flex"
+          />
           {(offline ||
             (viewer.admin &&
               !viewer.local &&

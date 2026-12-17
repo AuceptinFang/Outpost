@@ -287,10 +287,24 @@ try {
   const wrong = await agent("/api/v1/console", "GET", undefined, "op_wrong");
   assert.equal(wrong.status, 401);
   assert.equal(await wrong.text(), "tokenInvalid");
-  // A token from an administrator still reaches only the owner's rules.
+  // An administrator's token may also change the settings, and nothing more.
   const elevated = (await issue(admin)).token;
-  const adminView = await agent("/api/v1/console", "GET", undefined, elevated);
-  assert.equal((await adminView.json()).viewer.admin, false);
+  const adminView = await (
+    await agent("/api/v1/console", "GET", undefined, elevated)
+  ).json();
+  assert.equal(adminView.viewer.admin, true);
+  assert.equal(adminView.viewer.agent, true);
+  assert.equal(
+    (await agent("/api/v1/settings", "PUT", adminView.settings, elevated))
+      .status,
+    204,
+  );
+  for (const [path, method, body] of [
+    ["/api/v1/users/" + user.viewer.id + "/status", "PUT", { disabled: true }],
+    ["/api/v1/agent-tokens", "POST"],
+    ["/api/v1/overview", "GET"],
+  ])
+    assert.equal((await agent(path, method, body, elevated)).status, 403, path);
   assert.equal(
     (await request("/api/v1/agent-tokens/revoke", alice, "POST")).status,
     204,

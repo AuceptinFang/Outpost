@@ -117,7 +117,8 @@ export function Guide({ data }: { data: Snapshot }) {
             <a className="text-primary hover:underline" href="/agent.md">
               给 agent 的说明
             </a>
-            ，在本机调用接口查看、新增和撤销路由规则，保存和撤销前先问你。
+            ，在本机调用接口查看、新增和撤销路由规则，
+            {viewer.admin && "部署和升级服务端，"}操作前先问你。
           </p>
         ) : (
           <>
@@ -130,9 +131,16 @@ export function Guide({ data }: { data: Snapshot }) {
               <li>查看你的路由规则和设备</li>
               <li>新增路由规则，保存前先问你</li>
               <li>撤销你的路由规则，撤销前先问你</li>
+              {viewer.admin && (
+                <>
+                  <li>部署和升级服务端，在服务器上运行命令前先问你</li>
+                  <li>修改「设置」，比如填出口地址和公钥</li>
+                </>
+              )}
             </ul>
             <p>
-              它不能改设置、管理用户或绑定设备。口令可以在右上角的账号里随时作废。完整规则见
+              它不能{viewer.admin ? "" : "改设置、"}
+              管理用户或绑定设备。口令可以在右上角的账号里随时作废。完整规则见
               <a className="text-primary hover:underline" href="/agent.md">
                 给 agent 的说明
               </a>
@@ -140,7 +148,7 @@ export function Guide({ data }: { data: Snapshot }) {
             </p>
           </>
         )}
-        <CopyPrompt local={viewer.local} />
+        <CopyPrompt local={viewer.local} admin={viewer.admin} />
       </section>
     </div>
   );

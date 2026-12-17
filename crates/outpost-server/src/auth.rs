@@ -318,10 +318,8 @@ async fn authenticate(
         .and_then(|v| v.strip_prefix("Bearer "))
         .map(str::to_owned);
     let viewer = if let (Some(p), Some(token)) = (&auth.provider, bearer) {
-        // An agent token acts as its owner, on route rules only.
-        if !crate::agent::allowed(req.method(), req.uri().path()) {
-            return (StatusCode::FORBIDDEN, "forbidden").into_response();
-        }
+        // An agent token acts as its owner, on route rules and, for an
+        // administrator, the settings. The role is checked on every request.
         let row: Result<Option<(i64, String, Option<i64>)>, _> = sqlx::query_as(
             "SELECT u.id,u.subject,u.disabled_at FROM agent_tokens t JOIN users u ON u.id=t.user_id
              WHERE t.digest=? AND t.expires_at>unixepoch() AND u.issuer=?",
@@ -331,13 +329,19 @@ async fn authenticate(
         .fetch_optional(&auth.pool)
         .await;
         match row {
-            Ok(Some((id, subject, None))) => Viewer {
-                id: Some(id),
-                admin: false,
-                subject,
-                local: false,
-                agent: true,
-            },
+            Ok(Some((id, subject, None))) => {
+                let admin = p.admins.contains(&subject);
+                if !crate::agent::allowed(req.method(), req.uri().path(), admin) {
+                    return (StatusCode::FORBIDDEN, "forbidden").into_response();
+                }
+                Viewer {
+                    id: Some(id),
+                    admin,
+                    subject,
+                    local: false,
+                    agent: true,
+                }
+            }
             Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
             Ok(None) => return (StatusCode::UNAUTHORIZED, "tokenInvalid").into_response(),
             Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -518,8 +522,13 @@ async fn cli_login(
         .await;
         match row {
             Ok(Some((user_id, None))) => {
-                return match issue_cli_redirect(&p, user_id, query.port, &query.state, query.challenge)
-                {
+                return match issue_cli_redirect(
+                    &p,
+                    user_id,
+                    query.port,
+                    &query.state,
+                    query.challenge,
+                ) {
                     Ok(location) => Redirect::to(&location).into_response(),
                     Err(status) => status.into_response(),
                 };
