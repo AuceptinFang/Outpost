@@ -1,147 +1,135 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type ReactNode, useState } from "react";
+import {
+  Button,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@lexmount.com/abyss-ui";
 import { type Snapshot, message } from "./api";
 
 export function useUser(data: Snapshot) {
+  const legacyName = data.viewer.local ? "本机管理员" : "历史账号";
   const names = new Map(
-    data.users.map((u) => [u.id, u.local ? "本机管理员" : u.subject]),
+    data.users.map((u) => [u.id, u.local ? legacyName : u.subject]),
   );
   return (id: number) => names.get(id) ?? "#" + id;
 }
 
-export function PageHead({
-  title,
-  note,
-  children,
-}: {
-  title: string;
-  note?: ReactNode;
-  children?: ReactNode;
-}) {
-  return (
-    <div className="page-head">
-      <div>
-        <h1>{title}</h1>
-        {note && <p className="muted">{note}</p>}
-      </div>
-      {children}
-    </div>
-  );
-}
+export type Column = { label: string; className?: string };
 
 export function Records<T extends { id: number }>({
   items,
   head,
   row,
   empty,
-  className,
   limit = 12,
 }: {
   items: T[];
-  head: { label: string; className?: string }[];
+  head: Column[];
   row: (item: T) => ReactNode;
   empty: ReactNode;
-  className?: string;
   limit?: number;
 }) {
   const [requested, setPage] = useState(0);
   const count = Math.ceil(items.length / limit);
   const page = Math.min(requested, Math.max(0, count - 1));
   return (
-    <div className={"sheet " + (className ?? "")}>
-      <table>
-        <thead>
-          <tr>
+    <>
+      <Table>
+        <TableHeader>
+          <TableRow>
             {head.map((h) => (
-              <th key={h.label} className={h.className}>
+              <TableHead key={h.label} className={h.className}>
                 {h.label}
-              </th>
+              </TableHead>
             ))}
-          </tr>
-        </thead>
-        <tbody>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
           {items.slice(page * limit, (page + 1) * limit).map((item) => (
-            <tr key={item.id}>{row(item)}</tr>
+            <TableRow key={item.id}>{row(item)}</TableRow>
           ))}
           {!items.length && (
-            <tr>
-              <td className="empty" colSpan={head.length}>
+            <TableRow className="hover:bg-transparent">
+              <TableCell
+                className="text-muted-foreground py-12 text-center whitespace-normal"
+                colSpan={head.length}
+              >
                 {empty}
-              </td>
-            </tr>
+              </TableCell>
+            </TableRow>
           )}
-        </tbody>
-      </table>
+        </TableBody>
+      </Table>
       {count > 1 && (
-        <div className="pager">
-          <button
-            className="btn small"
+        <div className="mt-4 flex items-center justify-end gap-3 text-sm">
+          <Button
+            variant="outline"
+            size="sm"
             disabled={!page}
             onClick={() => setPage(page - 1)}
           >
             上一页
-          </button>
-          <span>
+          </Button>
+          <span className="text-muted-foreground tabular-nums">
             {page + 1} / {count}
           </span>
-          <button
-            className="btn small"
+          <Button
+            variant="outline"
+            size="sm"
             disabled={page + 1 >= count}
             onClick={() => setPage(page + 1)}
           >
             下一页
-          </button>
+          </Button>
         </div>
       )}
-    </div>
+    </>
   );
 }
 
-/** A native modal dialog: focus trap, Esc and the backdrop close it. */
+/** An always-open dialog; the caller unmounts it to close. */
 export function Modal({
   title,
-  note,
+  description,
   close,
   busy = false,
   children,
 }: {
   title: ReactNode;
-  note?: ReactNode;
+  description?: string;
   close: () => void;
   busy?: boolean;
   children: ReactNode;
 }) {
-  const ref = useRef<HTMLDialogElement>(null);
-  // Only a press that starts and ends on the backdrop closes the dialog,
-  // so selecting text in a field and releasing outside keeps it open.
-  const pressed = useRef(false);
-  useEffect(() => {
-    const dialog = ref.current;
-    if (dialog && !dialog.open) dialog.showModal();
-    return () => dialog?.close();
-  }, []);
   return (
-    <dialog
-      ref={ref}
-      className="modal"
-      onCancel={(e) => {
-        e.preventDefault();
-        if (!busy) close();
-      }}
-      onMouseDown={(e) => {
-        pressed.current = e.target === ref.current;
-      }}
-      onClick={(e) => {
-        if (pressed.current && e.target === ref.current && !busy) close();
+    <Dialog
+      open
+      onOpenChange={(open) => {
+        if (!open && !busy) close();
       }}
     >
-      <div className="modal-body">
-        <header>
-          <h2>{title}</h2>
-          {note && <p className="muted">{note}</p>}
-        </header>
+      <DialogContent
+        showCloseButton={false}
+        className="max-h-[90dvh] overflow-y-auto"
+        {...(description ? {} : { "aria-describedby": undefined })}
+      >
+        <DialogHeader>
+          <DialogTitle className="flex items-center gap-3">{title}</DialogTitle>
+          {description && <DialogDescription>{description}</DialogDescription>}
+        </DialogHeader>
         {children}
-      </div>
-    </dialog>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -163,7 +151,7 @@ export function Confirm({
   failure,
 }: {
   title: string;
-  description: string;
+  description?: string;
   action: string;
   close: () => void;
   confirm: () => void;
@@ -171,16 +159,29 @@ export function Confirm({
   failure: unknown;
 }) {
   return (
-    <Modal title={title} note={description} close={close} busy={pending}>
+    <Modal title={title} description={description} close={close} busy={pending}>
       <Failure error={failure} />
-      <footer>
-        <button className="btn" disabled={pending} onClick={close}>
+      <DialogFooter>
+        <Button variant="outline" disabled={pending} onClick={close}>
           取消
-        </button>
-        <button className="btn danger" disabled={pending} onClick={confirm}>
+        </Button>
+        <Button variant="destructive" disabled={pending} onClick={confirm}>
           {action}
-        </button>
-      </footer>
+        </Button>
+      </DialogFooter>
     </Modal>
+  );
+}
+
+export function Facts({ rows }: { rows: [string, ReactNode][] }) {
+  return (
+    <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-3 gap-y-2.5 text-sm">
+      {rows.map(([name, value]) => (
+        <div className="contents" key={name}>
+          <dt className="text-muted-foreground">{name}</dt>
+          <dd className="break-all whitespace-pre-wrap">{value}</dd>
+        </div>
+      ))}
+    </dl>
   );
 }

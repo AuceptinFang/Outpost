@@ -1,8 +1,15 @@
 import { useState } from "react";
+import {
+  Button,
+  Card,
+  CardContent,
+  CardFooter,
+  Input,
+} from "@lexmount.com/abyss-ui";
 import { type Settings, type Snapshot, useWrite } from "./api";
-import { Failure, PageHead } from "./shared";
+import { Failure } from "./shared";
 
-type Hours = "max_hours" | "default_hours";
+type NumberField = "max_hours" | "default_hours" | "sync_seconds";
 
 export function Preferences({ data }: { data: Snapshot }) {
   const [draft, setDraft] = useState<Settings>();
@@ -10,23 +17,19 @@ export function Preferences({ data }: { data: Snapshot }) {
   const stale =
     draft !== undefined && draft.revision !== data.settings.revision;
   const write = useWrite(() => setDraft(undefined));
-  const field = (key: Hours, label: string, hint: string, max: number) => (
-    <div className="setting">
-      <div>
-        <label htmlFor={key}>{label}</label>
-        <p className="hint" id={key + "-hint"}>
-          {hint}
-        </p>
-      </div>
-      <span className="suffixed">
-        <input
+  const field = (key: NumberField, label: string, max: number) => (
+    <div className="flex items-center justify-between gap-4 py-4 text-sm first:pt-0">
+      <label htmlFor={key} className="font-medium">
+        {label}
+      </label>
+      <div className="text-muted-foreground flex items-center gap-2">
+        <Input
           id={key}
-          aria-describedby={key + "-hint"}
-          className="input"
+          className="text-foreground w-24"
           value={current[key] || ""}
           required
           type="number"
-          min={1}
+          min={key === "sync_seconds" ? 5 : 1}
           max={max}
           disabled={write.isPending}
           onChange={(e) => {
@@ -34,66 +37,105 @@ export function Preferences({ data }: { data: Snapshot }) {
             setDraft({ ...current, [key]: Number(e.target.value) });
           }}
         />
-        小时
-      </span>
+        {key === "sync_seconds" ? "秒" : "小时"}
+      </div>
     </div>
   );
   return (
-    <section className="page narrow">
-      <PageHead
-        title="设置"
-        note="只影响之后提交的报备，已有报备保持原到期时间。"
-      />
-      <form
-        className="sheet"
-        onSubmit={(e) => {
-          e.preventDefault();
-          write.mutate({ path: "settings", method: "PUT", body: current });
-        }}
-      >
-        {field("max_hours", "单次最长时长", "上限 24 小时", 24)}
-        {field(
-          "default_hours",
-          "默认有效时长",
-          "新建报备时预填，不超过单次最长时长",
-          current.max_hours,
-        )}
-        <div className="setting">
-          <div>
-            <span>允许的网段</span>
-            <p className="hint">由服务端校验，暂不可修改</p>
-          </div>
-          <span className="muted">非私网 IPv4 · /24 至 /32</span>
-        </div>
-        <footer>
+    <form
+      className="max-w-2xl"
+      onSubmit={(e) => {
+        e.preventDefault();
+        write.mutate({ path: "settings", method: "PUT", body: current });
+      }}
+    >
+      <Card>
+        <CardContent className="divide-y">
+          {field("max_hours", "单次最长时长", 24)}
+          {field("default_hours", "默认有效时长", current.max_hours)}
+          {!data.viewer.local && (
+            <>
+              {field("sync_seconds", "客户端同步周期", 120)}
+              <label className="flex items-center justify-between gap-4 py-4 text-sm font-medium">
+                允许注册新设备
+                <input
+                  type="checkbox"
+                  className="size-4 accent-primary"
+                  checked={current.enrollment_open}
+                  disabled={write.isPending}
+                  onChange={(e) => {
+                    write.reset();
+                    setDraft({ ...current, enrollment_open: e.target.checked });
+                  }}
+                />
+              </label>
+              <div className="grid gap-4 pt-4">
+                <label className="field">
+                  网关地址
+                  <Input
+                    value={current.gateway_endpoint}
+                    placeholder="gateway.example.com:51820"
+                    autoComplete="off"
+                    disabled={write.isPending}
+                    onChange={(e) => {
+                      write.reset();
+                      setDraft({
+                        ...current,
+                        gateway_endpoint: e.target.value.trim(),
+                      });
+                    }}
+                  />
+                </label>
+                <label className="field">
+                  网关公钥
+                  <Input
+                    value={current.gateway_public_key}
+                    className="font-mono"
+                    placeholder="WireGuard 公钥（Base64）"
+                    autoComplete="off"
+                    disabled={write.isPending}
+                    onChange={(e) => {
+                      write.reset();
+                      setDraft({
+                        ...current,
+                        gateway_public_key: e.target.value.trim(),
+                      });
+                    }}
+                  />
+                </label>
+                <p className="text-muted-foreground text-xs">
+                  网关信息会同步给已绑定设备。请勿填写私钥。留空两项可取消登记。
+                </p>
+              </div>
+            </>
+          )}
+        </CardContent>
+        <CardFooter className="flex-wrap justify-end gap-3 border-t">
           {stale ? (
-            <p className="notice" role="alert">
+            <p className="notice mr-auto" role="alert">
               设置已在别处修改。
-              <button
+              <Button
                 type="button"
-                className="text-button"
+                variant="link"
+                size="sm"
                 onClick={() => setDraft(undefined)}
               >
                 载入最新设置
-              </button>
+              </Button>
             </p>
           ) : (
             <Failure error={write.error} />
           )}
           {write.isSuccess && !draft && (
-            <span className="saved" role="status">
+            <span className="text-muted-foreground text-sm" role="status">
               已保存
             </span>
           )}
-          <button
-            className="btn primary"
-            disabled={!draft || stale || write.isPending}
-            type="submit"
-          >
+          <Button disabled={!draft || stale || write.isPending} type="submit">
             {write.isPending ? "保存中…" : "保存设置"}
-          </button>
-        </footer>
-      </form>
-    </section>
+          </Button>
+        </CardFooter>
+      </Card>
+    </form>
   );
 }

@@ -1,9 +1,14 @@
+import { useCallback } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 
 export type Settings = {
   max_hours: number;
   default_hours: number;
   audit_minutes: number;
+  sync_seconds: number;
+  enrollment_open: boolean;
+  gateway_endpoint: string;
+  gateway_public_key: string;
   revision: number;
 };
 export type Report = {
@@ -25,6 +30,10 @@ export type Account = {
 export type Device = {
   id: number;
   user_id: number;
+  name: string;
+  platform: string;
+  last_seen_at: number | null;
+  online: boolean;
   registered_at: number;
   revoked_at: number | null;
 };
@@ -33,9 +42,24 @@ export type Event = {
   actor_id: number;
   occurred_at: number;
   object_id: number;
-  action: "settings" | "submitted" | "revoked" | "disabled" | "enabled";
+  action:
+    | "device_added"
+    | "device_revoked"
+    | "device_logout"
+    | "settings"
+    | "submitted"
+    | "revoked"
+    | "disabled"
+    | "enabled";
+};
+export type Viewer = {
+  id: number | null;
+  subject: string;
+  admin: boolean;
+  local: boolean;
 };
 export type Snapshot = {
+  viewer: Viewer;
   now: number;
   version: string;
   agreement: string;
@@ -76,20 +100,22 @@ export function remaining(seconds: number) {
 
 /** Server error codes, as returned in the response body. */
 const errors: Record<string, string> = {
+  invalidPairing: "配对码无效、已过期或已被使用。请核对客户端状态。",
+  invalidGateway:
+    "请同时填写有效的网关地址和 32 字节 Base64 公钥，或将两项留空。",
   invalidSettings: "默认时长不能超过单次最长时长，且最长不超过 24 小时。",
   invalidHours: "有效时长超出当前允许的范围。",
   invalidReason: "请填写 1 至 500 字的理由。",
   invalidCidr: "请填写非私网 IPv4 的网络起始地址，前缀为 /24 至 /32。",
   agreementRequired: "请先勾选使用承诺。",
   stale: "记录已被修改，请重试。",
-  forbidden: "本机管理员账号不可用。",
+  forbidden: "当前账号没有操作权限。",
 };
 export const message = (e: unknown) =>
-  (e instanceof Error && errors[e.message]) ||
-  "操作没有完成，请检查本机服务后重试。";
+  (e instanceof Error && errors[e.message]) || "操作没有完成，请稍后重试。";
 
 async function api(path: string, method: string, body?: unknown) {
-  const response = await fetch("/api/v1/" + path, {
+  const response = await fetch(path, {
     method,
     headers: {
       "X-Outpost-Console": "1",
@@ -99,15 +125,45 @@ async function api(path: string, method: string, body?: unknown) {
     cache: "no-store",
     signal: AbortSignal.timeout(10000),
   });
+  if (response.status === 401) throw new Error("loginRequired");
   if (!response.ok) throw new Error(await response.text());
   return response;
 }
-export async function load(): Promise<Snapshot> {
-  return (await api("console", "GET")).json();
+export type SignedOut = { signedOut: "login" | "forbidden" | "expired" };
+
+export async function load(): Promise<Snapshot | SignedOut> {
+  try {
+    return await (await api("/api/v1/console", "GET")).json();
+  } catch (error) {
+    // Replace the previous session's data instead of serving a stale snapshot.
+    if (error instanceof Error && error.message === "loginRequired")
+      return { signedOut: "login" };
+    if (error instanceof Error && error.message === "forbidden")
+      return { signedOut: "forbidden" };
+    throw error;
+  }
 }
+
+export function logout() {
+  return api("/auth/logout", "POST");
+}
+
+export function useEndSession() {
+  const cache = useQueryClient();
+  return useCallback(
+    async (signedOut: SignedOut["signedOut"]) => {
+      await cache.cancelQueries({ queryKey: ["console"] });
+      cache.setQueryData(["console"], { signedOut });
+    },
+    [cache],
+  );
+}
+
 export function useWrite(onDone: () => void) {
   const cache = useQueryClient();
+  const endSession = useEndSession();
   return useMutation({
+    gcTime: 0,
     mutationFn: ({
       path,
       method = "POST",
@@ -116,10 +172,21 @@ export function useWrite(onDone: () => void) {
       path: string;
       method?: "POST" | "PUT";
       body?: unknown;
-    }) => api(path, method, body),
+    }) => api("/api/v1/" + path, method, body),
+    onError: async (error) => {
+      if (error.message === "loginRequired") await endSession("expired");
+      if (error.message === "forbidden")
+        await cache.invalidateQueries({ queryKey: ["console"] });
+    },
     onSuccess: async () => {
       await cache.invalidateQueries({ queryKey: ["console"] });
       onDone();
     },
   });
+}
+
+export async function previewDevice(
+  code: string,
+): Promise<{ name: string; platform: string; public_key: string }> {
+  return (await api("/api/v1/devices/preview", "POST", { code })).json();
 }

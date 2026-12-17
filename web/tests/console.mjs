@@ -11,6 +11,9 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const dir = await mkdtemp(join(tmpdir(), "outpost-test-"));
 const env = { ...process.env, OUTPOST_PORT: "0", OUTPOST_DATA_DIR: dir };
+// This suite always targets the isolated local console.
+for (const key of Object.keys(env))
+  if (key.startsWith("OUTPOST_OIDC_")) delete env[key];
 let server, browser;
 async function start() {
   server = spawn(join(root, "target/debug/outpost-server"), [], {

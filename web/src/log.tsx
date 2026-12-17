@@ -1,7 +1,11 @@
+import { Card, CardContent, TableCell } from "@lexmount.com/abyss-ui";
 import { type Event, type Snapshot, date } from "./api";
-import { PageHead, Records, useUser } from "./shared";
+import { Records, useUser } from "./shared";
 
 const actions: Record<Event["action"], string> = {
+  device_added: "绑定设备",
+  device_logout: "设备退出",
+  device_revoked: "撤销设备",
   settings: "修改设置",
   submitted: "提交报备",
   revoked: "撤销报备",
@@ -11,30 +15,43 @@ const actions: Record<Event["action"], string> = {
 
 export function Log({ data }: { data: Snapshot }) {
   const user = useUser(data);
+  const actors = !data.viewer.local;
   const object = (e: Event) =>
-    e.action === "disabled" || e.action === "enabled"
-      ? user(e.object_id)
-      : e.action === "settings"
-        ? "设置 · 第 " + e.object_id + " 版"
-        : "报备单 #" + e.object_id;
+    e.action.startsWith("device_")
+      ? "设备 #" + e.object_id
+      : e.action === "disabled" || e.action === "enabled"
+        ? user(e.object_id)
+        : e.action === "settings"
+          ? "设置 · 第 " + e.object_id + " 版"
+          : "报备单 #" + e.object_id;
   return (
-    <section className="page">
-      <PageHead
-        title="操作记录"
-        note="最近 200 条本机操作。网络流量审计尚未接入。"
-      />
-      <Records
-        items={data.events}
-        head={[{ label: "时间" }, { label: "操作" }, { label: "对象" }]}
-        empty="暂无操作记录"
-        row={(e) => (
-          <>
-            <td className="when">{date(e.occurred_at)}</td>
-            <td>{actions[e.action]}</td>
-            <td>{object(e)}</td>
-          </>
-        )}
-      />
-    </section>
+    <Card className="min-w-0">
+      <CardContent>
+        <Records
+          items={data.events}
+          head={[
+            { label: "时间" },
+            ...(actors ? [{ label: "操作人", className: "hide-sm" }] : []),
+            { label: "操作" },
+            { label: "对象" },
+          ]}
+          empty="暂无操作记录"
+          row={(e) => (
+            <>
+              <TableCell>{date(e.occurred_at)}</TableCell>
+              {actors && (
+                <TableCell className="hide-sm max-w-48 truncate">
+                  <bdi title={user(e.actor_id)}>{user(e.actor_id)}</bdi>
+                </TableCell>
+              )}
+              <TableCell>{actions[e.action]}</TableCell>
+              <TableCell className="max-w-56 truncate">
+                <bdi>{object(e)}</bdi>
+              </TableCell>
+            </>
+          )}
+        />
+      </CardContent>
+    </Card>
   );
 }

@@ -1,0 +1,221 @@
+import { useState } from "react";
+import { useMutation } from "@tanstack/react-query";
+import {
+  Badge,
+  Button,
+  Card,
+  CardContent,
+  DialogFooter,
+  Input,
+  TableCell,
+} from "@lexmount.com/abyss-ui";
+import {
+  type Device,
+  type Snapshot,
+  date,
+  previewDevice,
+  useWrite,
+  useEndSession,
+} from "./api";
+import { Confirm, Facts, Failure, Modal, Records, useUser } from "./shared";
+
+const platform = (id: string) =>
+  ({ windows: "Windows", linux: "Linux", macos: "macOS" })[id] ?? id;
+function Pair({ close }: { close: () => void }) {
+  const [code, setCode] = useState("");
+  const endSession = useEndSession();
+  const lookup = useMutation({
+    mutationFn: previewDevice,
+    gcTime: 0,
+    onError: async (err) => {
+      if (err.message === "loginRequired") await endSession("expired");
+    },
+  });
+  const register = useWrite(close);
+  const device = lookup.data;
+  const busy = lookup.isPending || register.isPending;
+  const normalized = code.replace(/[ -]/g, "").toUpperCase();
+  return (
+    <Modal
+      title={device ? "确认设备" : "添加设备"}
+      description={
+        device
+          ? "请核对客户端显示的公钥。只确认你本人发起的配对。"
+          : "在要添加的设备上运行下方命令，输入客户端给出的配对码。配对码 5 分钟内有效。"
+      }
+      close={close}
+      busy={busy}
+    >
+      <form
+        className="grid min-w-0 gap-4"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!device) lookup.mutate(normalized);
+          else
+            register.mutate({
+              path: "devices/approve",
+              body: { code: normalized, public_key: device.public_key },
+            });
+        }}
+      >
+        {device ? (
+          <Facts
+            rows={[
+              ["设备名称", <bdi>{device.name}</bdi>],
+              ["系统", platform(device.platform)],
+              ["设备公钥", <code>{device.public_key}</code>],
+            ]}
+          />
+        ) : (
+          <>
+            <code className="bg-muted block rounded-md p-3 text-sm break-all select-all">
+              outpost-client up --server {window.location.origin}
+            </code>
+            <label className="field">
+              配对码
+              <Input
+                autoFocus
+                required
+                autoComplete="off"
+                spellCheck={false}
+                disabled={busy}
+                className="font-mono uppercase tracking-wide"
+                value={code}
+                onChange={(e) => {
+                  lookup.reset();
+                  setCode(e.target.value);
+                }}
+                placeholder="XXXX-XXXX-XXXX"
+                maxLength={16}
+              />
+            </label>
+          </>
+        )}
+        <Failure error={lookup.error ?? register.error} />
+        <DialogFooter>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={close}
+            disabled={busy}
+          >
+            取消
+          </Button>
+          <Button
+            type="submit"
+            disabled={busy || !/^[0-9A-F]{12}$/.test(normalized)}
+          >
+            {device ? "确认绑定" : "核对设备"}
+          </Button>
+        </DialogFooter>
+      </form>
+    </Modal>
+  );
+}
+
+export function Devices({ data }: { data: Snapshot }) {
+  const [adding, setAdding] = useState(false);
+  const [selected, setSelected] = useState<Device>();
+  const user = useUser(data);
+  const write = useWrite(() => setSelected(undefined));
+  return (
+    <>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <p className="text-muted-foreground text-sm">
+          {data.settings.enrollment_open
+            ? "在线状态按最近一次配置同步计算，隧道连接单独判定。"
+            : "管理员已暂停新设备注册。"}
+        </p>
+        <Button
+          disabled={!data.settings.enrollment_open}
+          onClick={() => setAdding(true)}
+        >
+          添加设备
+        </Button>
+      </div>
+      <Card className="min-w-0">
+        <CardContent>
+          <Records
+            items={data.devices}
+            head={[
+              { label: "设备" },
+              ...(data.viewer.admin
+                ? [{ label: "所属账号", className: "hide-sm" }]
+                : []),
+              { label: "同步状态" },
+              { label: "最近同步", className: "hide-sm" },
+              { label: "操作" },
+            ]}
+            empty="暂无已绑定设备"
+            row={(d) => (
+              <>
+                <TableCell className="max-w-44">
+                  <bdi className="block truncate font-medium" title={d.name}>
+                    {d.name || "#" + d.id}
+                  </bdi>
+                  <span className="text-muted-foreground text-xs">
+                    {platform(d.platform)} · #{d.id}
+                  </span>
+                  {data.viewer.admin && (
+                    <bdi className="text-muted-foreground block truncate text-xs sm:hidden">
+                      {user(d.user_id)}
+                    </bdi>
+                  )}
+                </TableCell>
+                {data.viewer.admin && (
+                  <TableCell className="hide-sm max-w-48 truncate">
+                    <bdi title={user(d.user_id)}>{user(d.user_id)}</bdi>
+                  </TableCell>
+                )}
+                <TableCell>
+                  <Badge variant={d.online ? "default" : "outline"}>
+                    {d.revoked_at !== null
+                      ? "已撤销"
+                      : d.online
+                        ? "在线"
+                        : d.last_seen_at
+                          ? "离线"
+                          : "待同步"}
+                  </Badge>
+                </TableCell>
+                <TableCell className="hide-sm">
+                  {d.last_seen_at ? date(d.last_seen_at) : "—"}
+                </TableCell>
+                <TableCell>
+                  {d.revoked_at === null ? (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        write.reset();
+                        setSelected(d);
+                      }}
+                    >
+                      撤销
+                    </Button>
+                  ) : (
+                    "—"
+                  )}
+                </TableCell>
+              </>
+            )}
+          />
+        </CardContent>
+      </Card>
+      {adding && <Pair close={() => setAdding(false)} />}
+      {selected && (
+        <Confirm
+          title="撤销设备"
+          description={`撤销「${selected.name}」的同步凭据。若要恢复使用，需重新配对。`}
+          close={() => setSelected(undefined)}
+          action="确认撤销"
+          confirm={() =>
+            write.mutate({ path: "devices/" + selected.id + "/revoke" })
+          }
+          pending={write.isPending}
+          failure={write.error}
+        />
+      )}
+    </>
+  );
+}
