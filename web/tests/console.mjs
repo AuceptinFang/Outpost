@@ -1,0 +1,184 @@
+import { chromium } from "playwright-core";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createInterface } from "node:readline";
+import { once } from "node:events";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const dir = await mkdtemp(join(tmpdir(), "outpost-test-"));
+const env = { ...process.env, OUTPOST_PORT: "0", OUTPOST_DATA_DIR: dir };
+let server, browser;
+async function start() {
+  server = spawn(join(root, "target/debug/outpost-server"), [], {
+    cwd: root,
+    env,
+  });
+  const lines = createInterface({ input: server.stderr });
+  const [line] = await once(lines, "line");
+  const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+  assert(url, String(line));
+  lines.on("line", console.error);
+  return url;
+}
+async function stop() {
+  if (server?.exitCode === null) {
+    const exit = once(server, "exit");
+    server.kill("SIGINT");
+    await exit;
+  }
+}
+try {
+  let url = await start();
+  browser = await chromium.launch({ executablePath: process.env.CHROME });
+  const page = await browser.newPage({
+    viewport: { width: 1340, height: 860 },
+  });
+  page.setDefaultTimeout(4500);
+  const errors = [];
+  page.on("pageerror", (e) => {
+    console.error(e);
+    errors.push(e);
+  });
+  const see = (s) => page.getByText(s, { exact: true }).first().waitFor();
+  const click = (s) => page.getByText(s, { exact: true }).first().click();
+  const capture = async (name) => {
+    if (process.env.PREVIEW) {
+      await page.waitForTimeout(320);
+      await page.screenshot({
+        path: join(root, "target", name + ".png"),
+        fullPage: true,
+      });
+    }
+  };
+  const button = (s) => page.getByRole("button", { name: s, exact: true });
+  const api = async (path = "console", options = {}) =>
+    fetch(url + "/api/v1/" + path, {
+      ...options,
+      headers: {
+        "X-Outpost-Console": "1",
+        "Content-Type": "application/json",
+        ...options.headers,
+      },
+    });
+  const read = async () => await (await api()).json();
+  await page.goto(url);
+  await see("暂无报备单");
+  await capture("home");
+  await page.getByRole("link", { name: "设置", exact: true }).first().click();
+  await page.getByLabel("单次最长时长").fill("12");
+  await page.getByLabel("默认有效时长").fill("6");
+  await page.getByLabel("聚合窗口").fill("30");
+  await button("保存设置").click();
+  await see("已保存");
+  await capture("settings");
+  const cfg = (await read()).settings;
+  assert.equal(cfg.max_hours, 12);
+  assert.equal(cfg.audit_minutes, 30);
+  assert.equal(
+    (
+      await api("settings", {
+        method: "PUT",
+        body: JSON.stringify({ ...cfg, revision: 1 }),
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    (
+      await api("settings", {
+        method: "PUT",
+        body: JSON.stringify({ ...cfg, max_hours: 25 }),
+      })
+    ).status,
+    400,
+  );
+  assert.equal(
+    (await api("console", { headers: { Origin: "https://example.com" } }))
+      .status,
+    403,
+  );
+  assert.equal((await fetch(url + "/api/v1/console")).status, 403);
+  const valid = {
+    targets: "192.0.2.0/24",
+    reason: "test",
+    hours: 2,
+    accepted_version: "v1",
+  };
+  for (const change of [
+    { targets: "10.0.0.0/24" },
+    { targets: "::1/128" },
+    { targets: "192.0.2.0/23" },
+    { hours: 13 },
+    { reason: "  " },
+    { accepted_version: "" },
+  ]) {
+    assert.equal(
+      (
+        await api("applications", {
+          method: "POST",
+          body: JSON.stringify({ ...valid, ...change }),
+        })
+      ).status,
+      400,
+    );
+  }
+  await click("报备单");
+  await button("新建报备").click();
+  assert.equal(await page.locator("[name=hours]").inputValue(), "6");
+  await page.locator("[name=targets]").fill("10.0.0.1/32");
+  await page.locator("[name=reason]").fill("本地控制台验收");
+  assert(await button("提交报备").isDisabled());
+  await page.getByRole("checkbox").check();
+  await button("提交报备").click();
+  await page.getByRole("alert").waitFor();
+  await page.locator("[name=targets]").fill("192.0.2.0/24, 198.51.100.8/32");
+  await capture("dialog");
+  await button("提交报备").click();
+  await see("本地控制台验收");
+  await stop();
+  url = await start();
+  const state = await read();
+  assert.deepEqual(state.applications[0].targets, [
+    "192.0.2.0/24",
+    "198.51.100.8/32",
+  ]);
+  assert.equal(state.applications.length, 1);
+  assert.equal(state.settings.default_hours, 6);
+  assert.equal(state.events.length, 2);
+  await page.goto(url);
+  await see("本地控制台验收");
+  await capture("withdata");
+  await page.getByRole("button", { name: /192\.0\.2\.0/ }).click();
+  await button("撤销报备").click();
+  await button("确认").click();
+  await see("已撤销");
+  assert.equal(
+    (await api("applications/1/revoke", { method: "POST" })).status,
+    409,
+  );
+  assert.equal((await read()).events.length, 3);
+  await button("切换到深色").click();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await capture("mobile");
+  for (const path of ["", "applications", "settings", "events", "people"]) {
+    await page.goto(url + "/#/" + path);
+    await page.waitForTimeout(260);
+    const ok = await page.evaluate(
+      () => document.documentElement.scrollWidth <= innerWidth,
+    );
+    assert(ok, "mobile overflow on " + path);
+  }
+  await button("语言").click();
+  await click("English");
+  await see("Users & devices");
+  assert.deepEqual(errors, []);
+  console.log("Dashboard E2E passed");
+} finally {
+  await browser?.close();
+  await stop();
+  await rm(dir, { recursive: true, force: true });
+}
