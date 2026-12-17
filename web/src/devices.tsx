@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { InstallClient } from "./install";
-import { useSearchParams } from "react-router";
+import { Link, useSearchParams } from "react-router";
 import { useMutation } from "@tanstack/react-query";
 import {
   Badge,
@@ -152,11 +151,12 @@ export function Devices({ data }: { data: Snapshot }) {
   const showPair = adding || Boolean(urlCode && data.settings.enrollment_open);
   return (
     <>
-      {data.settings.enrollment_open && <InstallClient />}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <p className="text-muted-foreground text-sm">
-          {data.settings.enrollment_open ? "" : "管理员已暂停新设备注册。"}
-        </p>
+      <div className="flex flex-wrap items-center justify-end gap-3">
+        {!data.settings.enrollment_open && (
+          <p className="text-muted-foreground mr-auto text-sm">
+            管理员已暂停新设备注册。
+          </p>
+        )}
         <Button
           disabled={!data.settings.enrollment_open}
           onClick={() => setAdding(true)}
@@ -177,7 +177,14 @@ export function Devices({ data }: { data: Snapshot }) {
               { label: "最近联系", className: "hide-sm" },
               { label: "操作" },
             ]}
-            empty="暂无已绑定设备"
+            empty={
+              <>
+                暂无已绑定设备。
+                <Link className="text-primary hover:underline" to="/guide">
+                  安装客户端
+                </Link>
+              </>
+            }
             row={(d) => (
               <>
                 <TableCell className="max-w-44">

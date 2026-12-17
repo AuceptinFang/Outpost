@@ -120,7 +120,7 @@ export function remaining(seconds: number) {
 const errors: Record<string, string> = {
   invalidPairing: "配对码无效、已过期或已被使用。请核对客户端状态。",
   invalidGateway:
-    "请同时填写有效的网关地址和 32 字节 Base64 公钥，或将两项留空。",
+    "请同时填写有效的出口地址和 32 字节 Base64 公钥，或将两项留空。",
   invalidSettings: "默认时长不能超过单次最长时长，且最长不超过 24 小时。",
   invalidHours: "有效时长超出当前允许的范围。",
   invalidReason: "请填写 1 至 500 字的用途。",

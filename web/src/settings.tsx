@@ -74,7 +74,7 @@ export function Preferences({ data }: { data: Snapshot }) {
               </div>
               <div className="grid gap-4 pt-4">
                 <label className="field">
-                  网关地址
+                  出口地址
                   <Input
                     value={current.gateway_endpoint}
                     placeholder="gateway.example.com:51820"
@@ -90,7 +90,7 @@ export function Preferences({ data }: { data: Snapshot }) {
                   />
                 </label>
                 <label className="field">
-                  网关公钥
+                  出口公钥
                   <Input
                     value={current.gateway_public_key}
                     className="font-mono"

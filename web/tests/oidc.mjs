@@ -84,6 +84,12 @@ try {
     });
   });
   const page = await context.newPage();
+  // Copying must never fall back to a dialog the user has to copy from.
+  const dialogs = [];
+  page.on("dialog", (dialog) => {
+    dialogs.push(dialog.message());
+    void dialog.dismiss();
+  });
   const button = (name) => page.getByRole("button", { name, exact: true });
   const link = (name) => page.getByRole("link", { name, exact: true });
   const login = link("使用统一身份认证登录");
@@ -126,6 +132,10 @@ try {
   // In login mode the copied prompt carries a freshly issued token.
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(origin + "/#/devices");
+  await link("安装客户端").waitFor();
+  assert.equal(await button("复制安装命令").count(), 0);
+  await link("安装客户端").click();
+  await page.waitForURL(origin + "/#/guide");
   await button("Linux / macOS").click();
   await button("复制安装命令").click();
   assert.equal(
@@ -141,8 +151,13 @@ try {
       ps.endsWith("-Server '" + origin + "'"),
   );
   await fits();
-  await page.goto(origin + "/#/guide");
-  await page.getByRole("heading", { name: "安装客户端" }).waitFor();
+  await page.getByRole("heading", { name: "快速开始" }).waitFor();
+  await page.getByRole("heading", { name: "确认连通" }).waitFor();
+  assert.equal(
+    await page.getByRole("heading", { name: "启动出口服务" }).count(),
+    0,
+  );
+  assert.equal(await page.getByText("未配置出口").count(), 0);
   await button("复制 AI 提示词").click();
   await page.getByText("已复制（8 小时内有效）").waitFor();
   const prompt = await page.evaluate(() => navigator.clipboard.readText());
@@ -162,6 +177,16 @@ try {
   assert.equal(await page.locator("[role=dialog], table, .account").count(), 0);
   viewer = { ...users[1], admin: true };
   await page.reload();
+  await page.getByText("暂无路由规则").waitFor();
+  await page.getByText("未配置出口").waitFor();
+  await page.goto(origin + "/#/guide");
+  assert.equal(
+    await page.getByRole("heading", { name: "启动出口服务" }).count(),
+    0,
+  );
+  await page.getByRole("heading", { name: "安装客户端" }).waitFor();
+  await fits();
+  await page.goto(origin + "/#/");
   await page.getByText("暂无路由规则").waitFor();
   assert.equal(await button("192.0.2.0/24").count(), 0);
   await openNavigation();
@@ -196,6 +221,7 @@ try {
   await login.waitFor();
   assert.match(await page.getByRole("alert").textContent(), /无法访问控制台/);
   assert.deepEqual(errors, []);
+  assert.deepEqual(dialogs, []);
   console.log("OIDC UI tests passed (mock API)");
 } finally {
   await browser.close();

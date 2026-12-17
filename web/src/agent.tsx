@@ -30,16 +30,30 @@ ${done}`;
 口令 8 小时内有效，只能查看、新增和撤销我的路由规则。${done}`;
 }
 
-/** Copy text; fall back to a selection copy, then to a prompt the user copies from. */
-async function copy(text: string) {
+/** Copy text that may still be loading, within the click that asked for it. */
+async function copy(text: Promise<string>) {
+  if (typeof ClipboardItem !== "undefined" && navigator.clipboard?.write) {
+    try {
+      // Hand over a pending item now: Safari stops treating the write as part
+      // of the click once the token request has been awaited.
+      const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+      await navigator.clipboard.write([
+        new ClipboardItem({ "text/plain": blob }),
+      ]);
+      return true;
+    } catch {
+      await text; // A failed token request is reported as such.
+    }
+  }
+  const value = await text;
   try {
-    await navigator.clipboard.writeText(text);
+    await navigator.clipboard.writeText(value);
     return true;
   } catch {
-    // Plain HTTP pages other than localhost have no clipboard API.
+    // Fall back to a selection copy below.
   }
   const area = document.createElement("textarea");
-  area.value = text;
+  area.value = value;
   area.setAttribute("readonly", "");
   area.style.position = "fixed";
   area.style.opacity = "0";
@@ -47,7 +61,6 @@ async function copy(text: string) {
   area.select();
   const copied = document.execCommand("copy");
   area.remove();
-  if (!copied) window.prompt("复制下面的提示词，粘贴给 agent", text);
   return copied;
 }
 
@@ -74,18 +87,25 @@ export function CopyPrompt({
           ? "粘贴给 Claude Code 等 agent，它就能替你查询、新增和撤销路由规则。本机模式的接口不需要凭证，只交给你信任的 agent"
           : "粘贴给 Claude Code 等 agent，它就能替你查询、新增和撤销路由规则。提示词里带有 8 小时内有效的口令，只交给你信任的 agent"
       }
-      onClick={async () => {
-        let token: string | undefined;
-        if (!local) {
-          try {
-            token = (await issueAgentToken()).token;
-          } catch {
-            return show("签发口令失败");
-          }
-          void cache.invalidateQueries({ queryKey: ["console"] });
-        }
-        const copied = await copy(agentPrompt(window.location.origin, token));
-        if (copied) show(local ? "已复制" : "已复制（8 小时内有效）");
+      onClick={() => {
+        const origin = window.location.origin;
+        const text = local
+          ? Promise.resolve(agentPrompt(origin))
+          : issueAgentToken().then(({ token }) => {
+              void cache.invalidateQueries({ queryKey: ["console"] });
+              return agentPrompt(origin, token);
+            });
+        copy(text).then(
+          (copied) =>
+            show(
+              copied
+                ? local
+                  ? "已复制"
+                  : "已复制（8 小时内有效）"
+                : "复制失败，请重试",
+            ),
+          () => show("签发口令失败"),
+        );
       }}
     >
       <span aria-live="polite">{label || "复制 AI 提示词"}</span>

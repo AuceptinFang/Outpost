@@ -123,13 +123,9 @@ function useDarkMode() {
   return [dark, toggle] as const;
 }
 
-function Gateway({
-  offline,
-  configured,
-}: {
-  offline: boolean;
-  configured: boolean;
-}) {
+/** Shown only when something needs attention: the service is unreachable, or
+ *  an administrator still has to register the gateway. */
+function Gateway({ offline }: { offline: boolean }) {
   return (
     <Tooltip>
       <TooltipTrigger asChild>
@@ -146,15 +142,13 @@ function Gateway({
               (offline ? "bg-destructive" : "bg-muted-foreground/50")
             }
           />
-          {offline ? "服务无响应" : configured ? "已配置网关" : "未配置网关"}
+          {offline ? "服务无响应" : "未配置出口"}
         </Badge>
       </TooltipTrigger>
       <TooltipContent>
         {offline
           ? "正在重试。"
-          : configured
-            ? "已登记网关地址和公钥。连接状态请在客户端查看。"
-            : "可保存路由规则，配置网关后才能通过网关访问。"}
+          : "在「设置」里填写出口地址和公钥后，设备才能连上出口。"}
       </TooltipContent>
     </Tooltip>
   );
@@ -371,13 +365,13 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       header={
         <DashboardHeader>
           <CopyPrompt local={viewer.local} className="hidden sm:inline-flex" />
-          <Gateway
-            offline={offline}
-            configured={
-              !!data.settings.gateway_endpoint &&
-              !!data.settings.gateway_public_key
-            }
-          />
+          {(offline ||
+            (viewer.admin &&
+              !viewer.local &&
+              !(
+                data.settings.gateway_endpoint &&
+                data.settings.gateway_public_key
+              ))) && <Gateway offline={offline} />}
           <ModeToggleButton
             variant="ghost"
             isDarkMode={dark}
