@@ -1,5 +1,37 @@
 # Outpost 设备配对与配置同步
 
+## 从网页安装
+
+登录 Outpost，在「设备」或「使用说明」选择目标系统，点击「复制安装命令」。在要绑定的设备上执行。Linux 和 macOS 使用普通终端，Windows x64 使用管理员 PowerShell。只有本机回环地址可以使用 HTTP，远程控制台需要 HTTPS。管理员暂停注册时安装入口会隐藏。
+
+安装脚本会从 [GitHub Releases](https://github.com/AuceptinFang/Outpost/releases) 下载当前版本。可以先点击「查看脚本」。只验证下载、校验和与客户端版本时，在 Unix 终端执行下面的命令，不需要 sudo。
+
+```sh
+curl -fsSL https://github.com/AuceptinFang/Outpost/releases/download/v0.1.0/install.sh | sh -s -- --check
+```
+
+- 桌面默认自动打开浏览器。如果没打开，请执行 `outpost-client up --no-browser --server https://你的控制台地址`，打开终端中的链接。浏览器和终端不必在同一台机器。
+- 网页的「在线」反映配置同步。要核实隧道状态，请运行 `outpost-client status`。若提示「未启用」，先检查服务是否注册，并确认没有设置开发环境变量 `OUTPOST_CLIENT_DIR`。
+- Linux 可用 `systemctl status outpostd` 检查服务，macOS 用 `launchctl print system/org.outpost.outpostd`，Windows 用 `Get-Service outpostd`。校验失败时请停止安装，检查网络和版本。
+
+### 更新和卸载
+
+重复运行安装命令会复用已注册服务。升级时先执行 `outpost-client down`，用下面的卸载命令注销服务，保留身份，再从更新后的控制台复制安装命令。请使用原操作账号。
+
+彻底退出账号时，先在联网状态下执行 `outpost-client logout`，确认成功后再注销服务。卸载命令保留程序文件，便于重装。
+
+```sh
+# Linux / macOS，适用于网页安装的客户端
+sudo /opt/outpost/outpost-client uninstall
+```
+
+```powershell
+# Windows 管理员 PowerShell
+& "$env:ProgramFiles\Outpost\outpost-client.exe" uninstall
+```
+
+如需移除程序文件，请确认没有其他服务在使用。Unix 脚本安装位置为 `/opt/outpost`，命令链接为 `/usr/local/bin/outpost-client`。Windows 安装位置为 `%ProgramFiles%\Outpost`，删除后可从系统 Path 移除该项。
+
 ## 进程与身份
 
 客户端只有两个程序。`outpost-client` 负责发命令，`outpostd` 持有设备密钥、办理配对和同步报备。执行 `status --json` 可通过 `system_service` 查看当前连接的是系统服务还是用户进程。
