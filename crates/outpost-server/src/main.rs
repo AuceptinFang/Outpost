@@ -1,4 +1,5 @@
-//! Local, read-only control plane bootstrap.
+//! Loopback-only Outpost control plane.
+mod console;
 mod db;
 #[cfg(feature = "embed-web")]
 mod web;
@@ -16,6 +17,7 @@ async fn main() -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let pool = db::open(&dir.join("outpost.sqlite3")).await?;
     let app = Router::new()
+        .merge(console::router())
         .route("/healthz", get(health))
         .route("/api/v1/overview", get(overview))
         .with_state(pool.clone());

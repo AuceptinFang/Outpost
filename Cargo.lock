@@ -1276,6 +1276,7 @@ dependencies = [
  "mime_guess",
  "outpost-audit",
  "outpost-protocol",
+ "serde",
  "sqlx",
  "tempfile",
  "tokio",

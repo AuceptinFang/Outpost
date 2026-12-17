@@ -50,7 +50,7 @@ pub async fn overview(pool: &SqlitePool) -> Result<Overview, sqlx::Error> {
         applications,
         active_applications,
         invalidated_applications,
-        audit_window_seconds: outpost_audit::DEFAULT_WINDOW.get(),
+        audit_window_seconds: super::console::settings(pool).await?.audit_minutes * 60,
     })
 }
 

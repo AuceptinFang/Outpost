@@ -14,6 +14,7 @@ include_dir = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
 outpost-protocol.workspace = true
 outpost-audit.workspace = true
+serde.workspace = true
 sqlx.workspace = true
 tokio.workspace = true
 
