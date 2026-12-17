@@ -25,6 +25,7 @@ base64 = "0.22"
 boringtun = "0.7.1"
 ipnet.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
+sha2 = "0.10"
 smoltcp = { version = "0.14", default-features = false, features = ["proto-ipv4"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
@@ -39,4 +40,3 @@ rustix = { version = "1", features = ["process"] }
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
 widestring = "1"
-sha2 = "0.10"

@@ -9,6 +9,7 @@ use axum::{
     routing::{get, post},
 };
 use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
     EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse,
@@ -34,16 +35,33 @@ type Client = CoreClient<
     EndpointMaybeSet,
 >;
 const FLOW_TTL: u64 = 300;
+const CLI_GRANT_TTL: u64 = 60;
 const MAX_SESSION: i64 = 8 * 3600;
 const SESSION: &str = "outpost_session";
 const FLOW: &str = "outpost_login";
 
+enum Landing {
+    Home,
+    Devices(Option<String>),
+    Cli {
+        port: u16,
+        state: String,
+        challenge: String,
+    },
+}
+
 struct Pending {
-    devices: bool,
+    landing: Landing,
     start: Instant,
     state: String,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
+}
+
+struct CliGrant {
+    user_id: i64,
+    challenge: String,
+    start: Instant,
 }
 
 struct Provider {
@@ -53,6 +71,7 @@ struct Provider {
     http: reqwest::Client,
     client: Client,
     pending: Mutex<HashMap<String, Pending>>,
+    cli_grants: Mutex<HashMap<String, CliGrant>>,
 }
 
 #[derive(Clone)]
@@ -67,6 +86,8 @@ pub struct Viewer {
     pub subject: String,
     pub admin: bool,
     pub local: bool,
+    /// Signed in with an agent token rather than a browser session.
+    pub agent: bool,
 }
 
 fn env_value(key: &str) -> Result<Option<String>> {
@@ -188,6 +209,7 @@ impl Auth {
             http,
             client,
             pending: Mutex::new(HashMap::new()),
+            cli_grants: Mutex::new(HashMap::new()),
         };
         Ok(Self {
             pool,
@@ -199,9 +221,27 @@ impl Auth {
         self.provider.is_some()
     }
 
+    /// Consume a one-time PKCE CLI login grant issued by `/auth/cli`.
+    pub fn consume_cli_grant(&self, grant: &str, verifier: &str) -> Option<i64> {
+        let p = self.provider.as_deref()?;
+        if !(32..=128).contains(&verifier.len())
+            || !verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        {
+            return None;
+        }
+        let mut grants = p.cli_grants.lock().ok()?;
+        grants.retain(|_, v| v.start.elapsed().as_secs() < CLI_GRANT_TTL);
+        let entry = grants.remove(grant)?;
+        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        (entry.challenge == expected).then_some(entry.user_id)
+    }
+
     pub fn routes(&self) -> Router {
         Router::new()
             .route("/auth/login", get(login))
+            .route("/auth/cli", get(cli_login))
             .route("/auth/callback", get(callback))
             .route("/auth/logout", post(logout))
             .with_state(self.clone())
@@ -261,7 +301,7 @@ async fn same_origin(State(auth): State<Auth>, req: Request, next: Next) -> Resp
     response
 }
 
-fn digest(token: &str) -> Vec<u8> {
+pub(crate) fn digest(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -271,7 +311,38 @@ async fn authenticate(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let viewer = if let Some(p) = auth.provider {
+    let bearer = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .map(str::to_owned);
+    let viewer = if let (Some(p), Some(token)) = (&auth.provider, bearer) {
+        // An agent token acts as its owner, on route rules only.
+        if !crate::agent::allowed(req.method(), req.uri().path()) {
+            return (StatusCode::FORBIDDEN, "forbidden").into_response();
+        }
+        let row: Result<Option<(i64, String, Option<i64>)>, _> = sqlx::query_as(
+            "SELECT u.id,u.subject,u.disabled_at FROM agent_tokens t JOIN users u ON u.id=t.user_id
+             WHERE t.digest=? AND t.expires_at>unixepoch() AND u.issuer=?",
+        )
+        .bind(digest(&token))
+        .bind(&p.issuer)
+        .fetch_optional(&auth.pool)
+        .await;
+        match row {
+            Ok(Some((id, subject, None))) => Viewer {
+                id: Some(id),
+                admin: false,
+                subject,
+                local: false,
+                agent: true,
+            },
+            Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
+            Ok(None) => return (StatusCode::UNAUTHORIZED, "tokenInvalid").into_response(),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    } else if let Some(p) = auth.provider {
         let unauthorized = || (StatusCode::UNAUTHORIZED, "loginRequired").into_response();
         let Some(cookie) = jar.get(SESSION) else {
             return unauthorized();
@@ -286,6 +357,7 @@ async fn authenticate(
                 admin: p.admins.contains(&subject),
                 subject,
                 local: false,
+                agent: false,
             },
             Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
             Ok(None) => return unauthorized(),
@@ -297,6 +369,7 @@ async fn authenticate(
             admin: true,
             local: true,
             subject: "local".to_owned(),
+            agent: false,
         }
     };
     if !viewer.admin && req.uri().path() == "/api/v1/overview" {
@@ -321,12 +394,22 @@ impl Provider {
 #[derive(Deserialize)]
 struct Login {
     devices: Option<bool>,
+    pair: Option<String>,
 }
 
-async fn login(State(auth): State<Auth>, jar: CookieJar, Query(login): Query<Login>) -> Response {
-    let Some(p) = auth.provider else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+fn normalize_pair_code(raw: &str) -> Option<String> {
+    let text = raw.replace([' ', '-'], "").to_ascii_uppercase();
+    (text.len() == 12 && text.bytes().all(|c| c.is_ascii_hexdigit())).then_some(text)
+}
+
+fn valid_cli_token(raw: &str, min: usize, max: usize) -> bool {
+    (min..=max).contains(&raw.len())
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn start_oidc(p: &Provider, jar: CookieJar, landing: Landing) -> Response {
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let (url, state, nonce) = p
         .client
@@ -346,7 +429,7 @@ async fn login(State(auth): State<Auth>, jar: CookieJar, Query(login): Query<Log
     pending.insert(
         key.clone(),
         Pending {
-            devices: login.devices.unwrap_or(false),
+            landing,
             start: Instant::now(),
             state: state.secret().clone(),
             nonce,
@@ -358,6 +441,103 @@ async fn login(State(auth): State<Auth>, jar: CookieJar, Query(login): Query<Log
         Redirect::to(url.as_str()),
     )
         .into_response()
+}
+
+fn issue_cli_redirect(
+    p: &Provider,
+    user_id: i64,
+    port: u16,
+    state: &str,
+    challenge: String,
+) -> Result<String, StatusCode> {
+    let mut grants = p
+        .cli_grants
+        .lock()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    grants.retain(|_, v| v.start.elapsed().as_secs() < CLI_GRANT_TTL);
+    if grants.len() >= 512 {
+        return Err(StatusCode::TOO_MANY_REQUESTS);
+    }
+    let grant = CsrfToken::new_random_len(32).secret().clone();
+    grants.insert(
+        grant.clone(),
+        CliGrant {
+            user_id,
+            challenge,
+            start: Instant::now(),
+        },
+    );
+    Ok(format!(
+        "http://127.0.0.1:{port}/callback?grant={grant}&state={state}"
+    ))
+}
+
+async fn login(State(auth): State<Auth>, jar: CookieJar, Query(login): Query<Login>) -> Response {
+    let Some(p) = auth.provider else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let landing = if let Some(code) = login.pair.as_deref().and_then(normalize_pair_code) {
+        Landing::Devices(Some(code))
+    } else if login.devices.unwrap_or(false) {
+        Landing::Devices(None)
+    } else {
+        Landing::Home
+    };
+    start_oidc(&p, jar, landing)
+}
+
+#[derive(Deserialize)]
+struct CliLogin {
+    port: u16,
+    state: String,
+    challenge: String,
+}
+
+async fn cli_login(
+    State(auth): State<Auth>,
+    jar: CookieJar,
+    Query(query): Query<CliLogin>,
+) -> Response {
+    let Some(p) = auth.provider else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if query.port < 1024
+        || !valid_cli_token(&query.state, 16, 64)
+        || !valid_cli_token(&query.challenge, 43, 43)
+    {
+        return (StatusCode::BAD_REQUEST, "invalidCliLogin").into_response();
+    }
+    if let Some(cookie) = jar.get(SESSION) {
+        let row: Result<Option<(i64, Option<i64>)>, _> = sqlx::query_as(
+            "SELECT u.id,u.disabled_at FROM console_sessions s JOIN users u ON u.id=s.user_id
+             WHERE s.digest=? AND s.expires_at>unixepoch() AND u.issuer=?",
+        )
+        .bind(digest(cookie.value()))
+        .bind(&p.issuer)
+        .fetch_optional(&auth.pool)
+        .await;
+        match row {
+            Ok(Some((user_id, None))) => {
+                return match issue_cli_redirect(&p, user_id, query.port, &query.state, query.challenge)
+                {
+                    Ok(location) => Redirect::to(&location).into_response(),
+                    Err(status) => status.into_response(),
+                };
+            }
+            Ok(Some((_, Some(_)))) => return Redirect::to("/?auth=disabled").into_response(),
+            Ok(None) => (),
+            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        }
+    }
+    start_oidc(
+        &p,
+        jar,
+        Landing::Cli {
+            port: query.port,
+            state: query.state,
+            challenge: query.challenge,
+        },
+    )
 }
 
 #[derive(Deserialize)]
@@ -389,27 +569,46 @@ async fn callback(
     else {
         return (jar, Redirect::to("/?auth=failed")).into_response();
     };
-    let landing = if flow.devices { "/#/devices" } else { "/" };
     let old = jar.get(SESSION).map(|c| digest(c.value()));
-    let (cookie, location) = match establish(&auth.pool, &p, flow, code, old).await {
-        Ok(Some(cookie)) => (cookie, landing),
-        Ok(None) => (p.cookie(SESSION, String::new(), 0), "/?auth=disabled"),
+    let (landing, verifier, nonce) = (flow.landing, flow.verifier, flow.nonce);
+    let (cookie, location) = match establish(&auth.pool, &p, verifier, nonce, code, old).await {
+        Ok(Some((cookie, user_id))) => {
+            let location = match landing {
+                Landing::Home => "/".to_owned(),
+                Landing::Devices(None) => "/#/devices".to_owned(),
+                Landing::Devices(Some(pair)) => format!("/#/devices?code={pair}"),
+                Landing::Cli {
+                    port,
+                    state,
+                    challenge,
+                } => match issue_cli_redirect(&p, user_id, port, &state, challenge) {
+                    Ok(url) => url,
+                    Err(status) => return (jar.add(cookie), status).into_response(),
+                },
+            };
+            (cookie, location)
+        }
+        Ok(None) => (
+            p.cookie(SESSION, String::new(), 0),
+            "/?auth=disabled".to_owned(),
+        ),
         Err(_) => return (jar, Redirect::to("/?auth=failed")).into_response(),
     };
-    (jar.add(cookie), Redirect::to(location)).into_response()
+    (jar.add(cookie), Redirect::to(&location)).into_response()
 }
 
 async fn establish(
     pool: &SqlitePool,
     p: &Provider,
-    flow: Pending,
+    pkce_verifier: PkceCodeVerifier,
+    nonce: Nonce,
     code: String,
     old: Option<Vec<u8>>,
-) -> Result<Option<Cookie<'static>>> {
+) -> Result<Option<(Cookie<'static>, i64)>> {
     let tokens = p
         .client
         .exchange_code(AuthorizationCode::new(code))?
-        .set_pkce_verifier(flow.verifier)
+        .set_pkce_verifier(pkce_verifier)
         .request_async(&p.http)
         .await?;
     let verifier = p
@@ -419,7 +618,7 @@ async fn establish(
     let claims = tokens
         .id_token()
         .context("missing id token")?
-        .claims(&verifier, &flow.nonce)?;
+        .claims(&verifier, &nonce)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
     let ttl = (claims.expiration().timestamp() - now).min(MAX_SESSION);
     ensure!(
@@ -457,7 +656,7 @@ async fn establish(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(Some(p.cookie(SESSION, handle, ttl)))
+    Ok(Some((p.cookie(SESSION, handle, ttl), id)))
 }
 
 async fn logout(State(auth): State<Auth>, jar: CookieJar) -> Response {
@@ -478,4 +677,22 @@ async fn logout(State(auth): State<Auth>, jar: CookieJar) -> Response {
         StatusCode::NO_CONTENT,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_pair_code_and_cli_tokens() {
+        assert_eq!(
+            normalize_pair_code("abcd-1234-ef56").as_deref(),
+            Some("ABCD1234EF56")
+        );
+        assert_eq!(normalize_pair_code("https://evil.example"), None);
+        assert_eq!(normalize_pair_code("ABCD1234EF5"), None);
+        assert!(valid_cli_token("0123456789abcdef_-", 16, 64));
+        assert!(!valid_cli_token("short", 16, 64));
+        assert!(!valid_cli_token("bad/char?injected=1", 16, 64));
+    }
 }

@@ -1,4 +1,5 @@
 //! Loopback-only Outpost control plane.
+mod agent;
 mod auth;
 mod console;
 mod db;
@@ -26,7 +27,7 @@ async fn main() -> anyhow::Result<()> {
     let api = console::router().route("/api/v1/overview", get(overview));
     let mut app = auth.protect(api);
     if auth.oidc_enabled() {
-        app = app.merge(devices::client_routes());
+        app = app.merge(devices::client_routes(auth.clone()));
     }
     let app = app
         .route("/healthz", get(health))

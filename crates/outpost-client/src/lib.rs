@@ -18,6 +18,10 @@ pub enum Command {
     Up {
         server: Option<String>,
         name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        grant: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verifier: Option<String>,
     },
     Status,
     Sync,

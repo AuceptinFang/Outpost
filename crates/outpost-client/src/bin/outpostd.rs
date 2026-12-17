@@ -117,7 +117,13 @@ impl Daemon {
             .map(|d| d.secret);
         self.tunnel.apply(self.config.as_ref(), secret).await;
     }
-    async fn register(&mut self, server: Option<String>, name: Option<String>) -> Result<()> {
+    async fn register(
+        &mut self,
+        server: Option<String>,
+        name: Option<String>,
+        grant: Option<String>,
+        verifier: Option<String>,
+    ) -> Result<()> {
         let server = origin(
             server
                 .as_deref()
@@ -146,23 +152,34 @@ impl Daemon {
                 name: device.name.clone(),
                 platform: env::consts::OS.into(),
                 public_key: device.public_key(),
+                grant,
+                verifier,
             })
             .send()
             .await?;
         match response.status() {
             StatusCode::OK => (),
+            StatusCode::UNAUTHORIZED => bail!("登录授权已失效，请重新执行 up"),
             StatusCode::FORBIDDEN => bail!("管理员已关闭设备注册"),
             StatusCode::NOT_FOUND => bail!("服务端未开启 OIDC 设备注册"),
             status => bail!("注册失败，HTTP {status}"),
         }
         let p: Pairing = decode(response, 4096).await?;
+        ensure!(p.token.len() == 43, "服务端配对响应无效");
+        device.token = p.token;
+        if p.approved {
+            device.pairing = None;
+            save(&self.dir, STATE, &device)?;
+            self.device = Some(device);
+            self.revoked = false;
+            self.error = None;
+            self.refresh().await?;
+            return Ok(());
+        }
         ensure!(
-            p.code.len() == 12
-                && p.code.bytes().all(|c| c.is_ascii_hexdigit())
-                && p.token.len() == 43,
+            p.code.len() == 12 && p.code.bytes().all(|c| c.is_ascii_hexdigit()),
             "服务端配对响应无效"
         );
-        device.token = p.token;
         device.pairing = Some((p.code, p.expires_at));
         save(&self.dir, STATE, &device)?;
         self.device = Some(device);
@@ -238,7 +255,12 @@ impl Daemon {
     }
     async fn command(&mut self, cmd: Command) -> Result<Status> {
         match cmd {
-            Command::Up { server, name } => {
+            Command::Up {
+                server,
+                name,
+                grant,
+                verifier,
+            } => {
                 if let Some(d) = &self.device {
                     if let Some(s) = server {
                         ensure!(origin(&s)? == d.server, "更换服务端前请先 logout")
@@ -247,7 +269,7 @@ impl Daemon {
                     self.paused(false).await?;
                     self.refresh().await?;
                 } else {
-                    self.register(server, name).await?
+                    self.register(server, name, grant, verifier).await?
                 }
             }
             Command::Sync => {
@@ -458,6 +480,8 @@ mod tests {
         let missing_server = Command::Up {
             server: None,
             name: None,
+            grant: None,
+            verifier: None,
         };
         assert!(
             daemon

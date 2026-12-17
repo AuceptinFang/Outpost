@@ -22,6 +22,10 @@ pub struct Registration {
     pub public_key: String,
     pub name: String,
     pub platform: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -29,6 +33,8 @@ pub struct Pairing {
     pub token: String,
     pub code: String,
     pub expires_at: i64,
+    #[serde(default)]
+    pub approved: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]

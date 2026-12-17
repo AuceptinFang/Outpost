@@ -1,7 +1,7 @@
 //! Browser approval binds a pending device to an authenticated user.
 //! Device credentials cannot be used for browser or administrative actions.
 use crate::{
-    auth::Viewer,
+    auth::{Auth, Viewer},
     console::{Api, Error, finish},
 };
 use axum::{
@@ -28,12 +28,13 @@ pub fn console_routes() -> Router<SqlitePool> {
         .route("/api/v1/devices/{id}/revoke", post(revoke))
 }
 
-pub fn client_routes() -> Router<SqlitePool> {
+pub fn client_routes(auth: Auth) -> Router<SqlitePool> {
     Router::new()
         .route("/api/v1/client/register", post(register))
         .route("/api/v1/client/sync", post(sync))
         .route("/api/v1/client/pause", post(pause))
         .route("/api/v1/client/logout", post(logout))
+        .layer(Extension(auth))
         .layer(DefaultBodyLimit::max(2048))
         .layer(axum::middleware::from_fn(
             |req: axum::extract::Request, next: axum::middleware::Next| async move {
@@ -73,6 +74,7 @@ fn actor(viewer: &Viewer) -> Api<i64> {
 
 async fn register(
     State(pool): State<SqlitePool>,
+    auth: Option<Extension<Auth>>,
     Json(r): Json<Registration>,
 ) -> Api<Json<Pairing>> {
     let key = STANDARD
@@ -87,6 +89,55 @@ async fn register(
     {
         return Err(Error(StatusCode::BAD_REQUEST, "invalidDevice"));
     }
+
+    // Zero-click PKCE CLI grant path: immediately bind device to the authenticated user.
+    if r.grant.is_some() || r.verifier.is_some() {
+        let (Some(grant), Some(verifier), Some(Extension(auth))) = (r.grant, r.verifier, auth)
+        else {
+            return Err(Error(StatusCode::UNAUTHORIZED, "invalidGrant"));
+        };
+        let user_id = auth
+            .consume_cli_grant(&grant, &verifier)
+            .ok_or(Error(StatusCode::UNAUTHORIZED, "invalidGrant"))?;
+        let mut tx = pool.begin().await?;
+        let open: bool =
+            sqlx::query_scalar("SELECT enrollment_open FROM console_settings WHERE id=1")
+                .fetch_one(&mut *tx)
+                .await?;
+        if !open {
+            return Err(Error(StatusCode::FORBIDDEN, "enrollmentClosed"));
+        }
+        let token = CsrfToken::new_random_len(32).secret().clone();
+        let id: i64 = sqlx::query_scalar(
+            "INSERT INTO devices(user_id,name,platform,public_key,token_digest,registered_at)
+             SELECT ?,?,?,?,?,unixepoch()
+             WHERE EXISTS(SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)
+               AND NOT EXISTS(SELECT 1 FROM devices WHERE public_key=?)
+             RETURNING id",
+        )
+        .bind(user_id)
+        .bind(r.name.trim())
+        .bind(&r.platform)
+        .bind(&key)
+        .bind(digest(&token))
+        .bind(user_id)
+        .bind(&key)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(INVALID)?;
+        sqlx::query("DELETE FROM device_pairings WHERE public_key=?")
+            .bind(&key)
+            .execute(&mut *tx)
+            .await?;
+        let _ = finish(tx, user_id, "device_added", id).await?;
+        return Ok(Json(Pairing {
+            token,
+            code: String::new(),
+            expires_at: 0,
+            approved: true,
+        }));
+    }
+
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM device_pairings WHERE expires_at<=unixepoch()")
         .execute(&mut *tx)
@@ -123,6 +174,7 @@ async fn register(
         code,
         token,
         expires_at,
+        approved: false,
     }))
 }
 
@@ -454,15 +506,19 @@ mod tests {
             subject: "owner".into(),
             admin: false,
             local: false,
+            agent: false,
         };
         for n in [1, 2] {
             let key = STANDARD.encode([n; 32]);
             let Json(pair) = register(
                 State(db.clone()),
+                None,
                 Json(Registration {
                     public_key: key.clone(),
                     name: "lab".into(),
                     platform: "linux".into(),
+                    grant: None,
+                    verifier: None,
                 }),
             )
             .await

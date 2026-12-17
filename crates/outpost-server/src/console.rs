@@ -21,6 +21,7 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn router() -> Router<SqlitePool> {
     Router::new()
         .merge(crate::devices::console_routes())
+        .merge(crate::agent::routes())
         .route("/api/v1/console", get(snapshot))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/applications", post(submit))
@@ -120,6 +121,8 @@ struct Snapshot {
     users: Vec<User>,
     devices: Vec<Device>,
     events: Vec<Event>,
+    /// The viewer's unexpired agent tokens.
+    agent_tokens: i64,
 }
 
 async fn snapshot(
@@ -193,6 +196,12 @@ async fn snapshot(
     let now = sqlx::query_scalar("SELECT unixepoch()")
         .fetch_one(&mut *tx)
         .await?;
+    let agent_tokens = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_tokens WHERE user_id=? AND expires_at>unixepoch()",
+    )
+    .bind(viewer.id)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     Ok(Json(Snapshot {
         viewer,
@@ -204,6 +213,7 @@ async fn snapshot(
         users,
         devices,
         events,
+        agent_tokens,
     }))
 }
 
