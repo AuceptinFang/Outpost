@@ -45,52 +45,30 @@ $Server = 'https://outpost.example.org'
 
 ## 部署与发布
 
-以下步骤由管理员在服务器上完成。
+以下由管理员在一台 Linux 服务器上完成。控制台和出口服务装在同一台机器上，需要 systemd、nftables 和 `/dev/net/tun`。下面以 `https://outpost.example.com` 作为控制台地址。
 
-### 控制台
-
-控制台就是一个程序 `outpost-server`，网页已经打包在里面。下面以 `https://outpost.example.com` 作为控制台地址。
-
-1. 在服务器上编译，需要 Rust、Node.js 和 pnpm。产物是 `target/release/outpost-server`。
+1. 安装：
 
    ```sh
-   pnpm install --frozen-lockfile
-   pnpm build
+   curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install-server.sh | sudo sh
    ```
 
-2. 在 SSO 里为 Outpost 新建一个应用，回调地址填 `https://outpost.example.com/auth/callback`，记下签发方地址、客户端 ID 和客户端密钥。密钥存进 `/etc/outpost/oidc.secret`。
+   脚本从 GitHub 下载最新发行版并校验 SHA-256，安装控制台 `outpost-server` 和出口服务 `outpost-gateway`，并生成配置文件 `/etc/outpost/server.env`。
 
-3. 启动控制台：
+2. 在 SSO 里为 Outpost 新建应用，回调地址填 `https://outpost.example.com/auth/callback`。把签发方地址、客户端 ID 和控制台地址填进 `/etc/outpost/server.env`，客户端密钥写进 `/etc/outpost/oidc.secret`，权限设为 600。
 
-   ```sh
-   sudo env OUTPOST_OIDC_ISSUER=https://sso.example.com/application/o/outpost/ \
-     OUTPOST_OIDC_CLIENT_ID=outpost \
-     OUTPOST_OIDC_CLIENT_SECRET_FILE=/etc/outpost/oidc.secret \
-     OUTPOST_OIDC_ORIGIN=https://outpost.example.com \
-     OUTPOST_DATA_DIR=/var/lib/outpost \
-     target/release/outpost-server
-   ```
+3. 再运行一次第 1 步的命令。这次会启动控制台和出口服务，最后打印出口公钥。
 
-   它只监听本机的 `127.0.0.1:8700`。
+4. 用 Nginx 或 Caddy 把 `https://outpost.example.com` 转发到 `127.0.0.1:8700`，读取超时设为 30 秒以上。服务器放行 UDP 51820。
 
-4. 用 Nginx 或 Caddy 把 `https://outpost.example.com` 转发到 `127.0.0.1:8700`，读取超时设为 30 秒以上。
+5. 用浏览器登录控制台，点右上角的账号，复制「账号标识」，填进 `/etc/outpost/server.env` 的 `OUTPOST_OIDC_ADMIN_SUBJECTS`，运行 `sudo systemctl restart outpost-server`。刷新页面后进入「设置」，出口地址填 `服务器地址:51820`，出口公钥填第 3 步打印的那串。
 
-5. 用浏览器打开控制台登录，点右上角的账号，复制「账号标识」。在启动命令里加上 `OUTPOST_OIDC_ADMIN_SUBJECTS=<账号标识>` 后重启，这个账号就成为管理员。多个管理员用英文逗号分隔。
-
-更多选项见 [OIDC](docs/OIDC.md)。
-
-### 出口服务
-
-在控制台所在的 Linux 服务器上运行：
-
-```sh
-curl -fsSL https://控制台地址/install-exit.sh | sudo sh
-```
-
-脚本从 GitHub 下载最新发行版并校验 SHA-256，安装 `outpost-gateway` 和它的 systemd 服务，打开 IPv4 转发，首次运行时生成密钥，最后打印公钥。把公钥和 `服务器地址:51820` 填进控制台「设置」即可。服务器需要 systemd、nftables 和 `/dev/net/tun`，并放行 UDP 51820。
-
-出口服务默认读取 `/var/lib/outpost/outpost.sqlite3`，监听 `0.0.0.0:51820`，流量从默认路由的网卡出去，不需要配置。要改时在 `/etc/outpost/gateway.env` 里设置 `OUTPOST_GATEWAY_DB`、`OUTPOST_GATEWAY_LISTEN`、`OUTPOST_GATEWAY_TUN` 或 `OUTPOST_GATEWAY_NAT_OUT`，再运行 `sudo systemctl restart outpost-gateway`。再次运行安装命令即可升级，密钥和这份配置保持不变。工作原理见 [出口服务](docs/Gateway.md)。
+升级时再运行第 1 步的命令，配置、密钥和数据都会保留。出口服务的默认值和覆盖方式见 [出口服务](docs/Gateway.md)，登录的其他选项见 [OIDC](docs/OIDC.md)。
 
 ### 发布
 
-发布跟 `main` 绑定：把 Cargo 工作区版本（如 `0.1.1`）和锁文件的改动合进 `main`，**Publish clients** 工作流会在测试和各平台构建通过后，以 `v0.1.1` 发布五个平台的客户端、两个 Linux 出口服务包、安装脚本与 `SHA256SUMS`。已发布的版本不会重发，也可以在 GitHub Actions 里手动运行这个工作流补发当前版本。发布后，新安装直接取这个版本；已安装的客户端运行 `sudo outpost-client update`（Windows 在管理员终端运行 `outpost-client update`）升级，出口服务重新运行安装命令升级。
+发布跟 `main` 绑定：把 Cargo 工作区版本（如 `0.1.1`）和锁文件的改动合进 `main`，**Publish clients** 工作流会在测试和各平台构建通过后，以 `v0.1.1` 发布五个平台的客户端、两个 Linux 服务端包（控制台加出口服务）、安装脚本与 `SHA256SUMS`。已发布的版本不会重发，也可以在 GitHub Actions 里手动运行这个工作流补发当前版本。发布后，新安装直接取这个版本；已安装的客户端运行 `sudo outpost-client update`（Windows 在管理员终端运行 `outpost-client update`）升级，服务端重新运行安装命令升级。
+
+### 从源码构建
+
+需要 Rust、Node.js 和 pnpm。运行 `pnpm install --frozen-lockfile` 和 `pnpm build`，程序在 `target/release/`。

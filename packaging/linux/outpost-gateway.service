@@ -1,4 +1,4 @@
-# Installed by install-exit.sh. Override settings in /etc/outpost/gateway.env
+# Installed by install-server.sh. Override settings in /etc/outpost/gateway.env
 # (OUTPOST_GATEWAY_DB, _LISTEN, _TUN, _NAT_OUT) or with a drop-in.
 [Unit]
 Description=Outpost exit

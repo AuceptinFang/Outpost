@@ -1,0 +1,38 @@
+# Installed by install-server.sh. Settings live in /etc/outpost/server.env and
+# the SSO client secret in /etc/outpost/oidc.secret; both are kept on upgrade.
+[Unit]
+Description=Outpost console
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+DynamicUser=yes
+StateDirectory=outpost
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/outpost
+Environment=OUTPOST_DATA_DIR=/var/lib/outpost
+EnvironmentFile=/etc/outpost/server.env
+LoadCredential=oidc.secret:/etc/outpost/oidc.secret
+Environment=OUTPOST_OIDC_CLIENT_SECRET_FILE=%d/oidc.secret
+ExecStart=/usr/local/lib/outpost/outpost-server
+Restart=on-failure
+RestartSec=15s
+KillSignal=SIGINT
+UMask=0077
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

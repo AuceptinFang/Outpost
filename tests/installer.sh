@@ -43,19 +43,21 @@ if sh -s -- --check < web/public/install.sh; then exit 1; fi
 if sh -s -- http://invalid.example < web/public/install.sh; then exit 1; fi
 test ! -e "$fixture/elevated"
 
-# The exit installer verifies its own Linux package the same way.
+# The server installer verifies its own Linux package the same way.
 if [ "$(uname -s)" = Linux ]; then
-  gw="outpost-gateway-linux-$arch.tar.gz"
-  printf '#!/bin/sh\necho outpost-gateway 0.1.0\n' > "$fixture/outpost-gateway"
-  printf '[Service]\n' > "$fixture/outpost-gateway.service"
-  chmod +x "$fixture/outpost-gateway"
-  tar -czf "$fixture/$gw" -C "$fixture" outpost-gateway outpost-gateway.service
-  (cd "$fixture" && shasum -a 256 "$gw" > SHA256SUMS)
-  sh -s -- --check < web/public/install-exit.sh
-  grep -qx "$releases/download/v0.1.0/$gw" "$fixture/urls"
-  echo bad >> "$fixture/$gw"
-  if sh -s -- --check < web/public/install-exit.sh; then exit 1; fi
-  if [ "$(id -u)" != 0 ] && sh -s < web/public/install-exit.sh; then exit 1; fi
+  pkg="outpost-server-linux-$arch.tar.gz"
+  for name in outpost-server outpost-gateway; do
+    printf '#!/bin/sh\necho %s 0.1.0\n' "$name" > "$fixture/$name"
+    chmod +x "$fixture/$name"
+    printf '[Service]\n' > "$fixture/$name.service"
+  done
+  tar -czf "$fixture/$pkg" -C "$fixture" outpost-server outpost-gateway outpost-server.service outpost-gateway.service
+  (cd "$fixture" && shasum -a 256 "$pkg" > SHA256SUMS)
+  sh -s -- --check < web/public/install-server.sh
+  grep -qx "$releases/download/v0.1.0/$pkg" "$fixture/urls"
+  echo bad >> "$fixture/$pkg"
+  if sh -s -- --check < web/public/install-server.sh; then exit 1; fi
+  if [ "$(id -u)" != 0 ] && sh -s < web/public/install-server.sh; then exit 1; fi
 else
-  if sh -s -- --check < web/public/install-exit.sh; then exit 1; fi
+  if sh -s -- --check < web/public/install-server.sh; then exit 1; fi
 fi

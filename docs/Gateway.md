@@ -7,7 +7,7 @@
 
 ## 安装出口服务（Linux）
 
-在控制台所在的服务器上运行 `curl -fsSL https://控制台地址/install-exit.sh | sudo sh`。脚本安装 `/usr/local/lib/outpost/outpost-gateway` 与 `outpost-gateway.service`，写入 `/etc/sysctl.d/90-outpost-gateway.conf` 打开 IPv4 转发，生成密钥后启动服务并打印公钥。再次运行即升级，保留密钥、`/etc/outpost/gateway.env` 和 systemd drop-in。
+出口服务和控制台一起由 `install-server.sh` 安装，步骤见 [README](../README.md#部署与发布)。脚本安装 `/usr/local/lib/outpost/outpost-gateway` 与 `outpost-gateway.service`，写入 `/etc/sysctl.d/90-outpost-gateway.conf` 打开 IPv4 转发，生成密钥后启动服务并打印公钥。再次运行即升级，保留密钥、`/etc/outpost/gateway.env` 和 systemd drop-in。
 
 `serve` 不接受命令行参数，默认值都可用环境变量覆盖，systemd 服务从 `/etc/outpost/gateway.env` 读取：
 

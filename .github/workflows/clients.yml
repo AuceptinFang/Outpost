@@ -4,6 +4,8 @@ on:
     paths:
       - "crates/outpost-client/**"
       - "crates/outpost-gateway/**"
+      - "crates/outpost-server/**"
+      - "web/**"
       - "crates/outpost-protocol/**"
       - "packaging/linux/**"
       - "Cargo.*"
@@ -52,17 +54,27 @@ jobs:
           name: outpost-${{ matrix.platform }}
           path: outpost-${{ matrix.platform }}.*
           if-no-files-found: error
-      # The exit runs on the console's Linux server and ships with its systemd unit.
-      - name: Build and package the exit
+      # The console (with its web UI built in) and the exit run on one Linux
+      # server and ship together with their systemd units.
+      - if: runner.os == 'Linux'
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - name: Build and package the server
         if: runner.os == 'Linux'
         run: |
-          cargo +stable build --release --locked -p outpost-gateway
+          npm install --global pnpm@12.6.0
+          pnpm install --frozen-lockfile
+          pnpm --dir web build
+          cargo +stable build --release --locked -p outpost-server --features embed-web -p outpost-gateway
           target/release/outpost-gateway --version
-          cp packaging/linux/outpost-gateway.service target/release/
-          tar -czf outpost-gateway-${{ matrix.platform }}.tar.gz -C target/release outpost-gateway outpost-gateway.service
+          cp packaging/linux/outpost-server.service packaging/linux/outpost-gateway.service target/release/
+          tar -czf outpost-server-${{ matrix.platform }}.tar.gz -C target/release \
+            outpost-server outpost-gateway outpost-server.service outpost-gateway.service
       - if: runner.os == 'Linux'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: outpost-gateway-${{ matrix.platform }}
-          path: outpost-gateway-${{ matrix.platform }}.tar.gz
+          name: outpost-server-${{ matrix.platform }}
+          path: outpost-server-${{ matrix.platform }}.tar.gz
           if-no-files-found: error
