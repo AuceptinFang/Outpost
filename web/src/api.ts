@@ -135,7 +135,7 @@ const errors: Record<string, string> = {
 export const message = (e: unknown) =>
   (e instanceof Error && errors[e.message]) || "操作没有完成，请稍后重试。";
 
-async function api(path: string, method: string, body?: unknown) {
+export async function api(path: string, method: string, body?: unknown) {
   const response = await fetch(path, {
     method,
     headers: {
@@ -182,6 +182,7 @@ export function useEndSession() {
   return useCallback(
     async (signedOut: SignedOut["signedOut"]) => {
       await cache.cancelQueries({ queryKey: ["console"] });
+      cache.removeQueries({ queryKey: ["audit"] });
       cache.setQueryData(["console"], { signedOut });
     },
     [cache],

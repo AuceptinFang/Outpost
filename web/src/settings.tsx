@@ -9,7 +9,8 @@ import {
 import { type Settings, type Snapshot, useWrite } from "./api";
 import { Failure } from "./shared";
 
-type NumberField = "max_hours" | "default_hours" | "sync_seconds";
+type NumberField =
+  "audit_minutes" | "max_hours" | "default_hours" | "sync_seconds";
 
 export function Preferences({ data }: { data: Snapshot }) {
   const [draft, setDraft] = useState<Settings>();
@@ -37,7 +38,11 @@ export function Preferences({ data }: { data: Snapshot }) {
             setDraft({ ...current, [key]: Number(e.target.value) });
           }}
         />
-        {key === "sync_seconds" ? "秒" : "小时"}
+        {key === "sync_seconds"
+          ? "秒"
+          : key === "audit_minutes"
+            ? "分钟"
+            : "小时"}
       </div>
     </div>
   );
@@ -53,6 +58,7 @@ export function Preferences({ data }: { data: Snapshot }) {
         <CardContent className="divide-y">
           {field("max_hours", "单次最长时长", 24)}
           {field("default_hours", "默认有效时长", current.max_hours)}
+          {field("audit_minutes", "流量审计窗口", 1440)}
           {!data.viewer.local && (
             <>
               {field("sync_seconds", "旧版客户端同步周期", 120)}

@@ -71,6 +71,11 @@ try {
   await page.goto(url);
   await see("暂无路由规则");
   await capture("home");
+  await page.getByRole("link", { name: "流量审计", exact: true }).first().click();
+  await see("暂无流量记录");
+  await capture("audit");
+  await page.getByLabel("审计结果").selectOption("deny");
+  await see("没有匹配的流量记录");
   await page.getByRole("link", { name: "设置", exact: true }).first().click();
   await page.getByLabel("单次最长时长").fill("12");
   await page.getByLabel("默认有效时长").fill("6");

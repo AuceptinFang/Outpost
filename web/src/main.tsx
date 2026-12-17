@@ -23,6 +23,7 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import {
+  Activity,
   BookOpen,
   ClipboardList,
   Monitor,
@@ -65,6 +66,7 @@ import {
   useWrite,
 } from "./api";
 import { Reports } from "./reports";
+import { Audit } from "./audit";
 import { Log } from "./log";
 import { Preferences } from "./settings";
 import { Devices } from "./devices";
@@ -320,6 +322,12 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       : []),
     ...(viewer.admin
       ? [
+          {
+            path: "/audit",
+            title: "流量审计",
+            icon: Activity,
+            element: <Audit data={data} />,
+          },
           {
             path: "/log",
             title: "操作记录",

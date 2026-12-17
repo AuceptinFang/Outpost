@@ -116,7 +116,7 @@ try {
     await fits();
   }
   viewer = { ...users[0], admin: false };
-  for (const route of ["settings", "users", "log", "reports"]) {
+  for (const route of ["settings", "users", "log", "reports", "audit"]) {
     await page.goto(origin + "/#/" + route);
     await page.waitForURL(origin + "/#/");
     await page.getByRole("heading", { name: "路由规则" }).waitFor();
