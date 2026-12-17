@@ -71,13 +71,12 @@ try {
   await page.getByRole("link", { name: "设置", exact: true }).first().click();
   await page.getByLabel("单次最长时长").fill("12");
   await page.getByLabel("默认有效时长").fill("6");
-  await page.getByLabel("聚合窗口").fill("30");
   await button("保存设置").click();
   await see("已保存");
   await capture("settings");
   const cfg = (await read()).settings;
   assert.equal(cfg.max_hours, 12);
-  assert.equal(cfg.audit_minutes, 30);
+  assert.equal(cfg.audit_minutes, 20);
   assert.equal(
     (
       await api("settings", {
@@ -154,17 +153,17 @@ try {
   await capture("withdata");
   await page.getByRole("button", { name: /192\.0\.2\.0/ }).click();
   await button("撤销报备").click();
-  await button("确认").click();
+  await button("确认撤销").click();
   await see("已撤销");
   assert.equal(
     (await api("applications/1/revoke", { method: "POST" })).status,
     409,
   );
   assert.equal((await read()).events.length, 3);
-  await button("切换到深色").click();
+  await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
   await capture("mobile");
-  for (const path of ["", "applications", "settings", "events", "people"]) {
+  for (const path of ["", "log", "settings"]) {
     await page.goto(url + "/#/" + path);
     await page.waitForTimeout(260);
     const ok = await page.evaluate(
@@ -172,9 +171,8 @@ try {
     );
     assert(ok, "mobile overflow on " + path);
   }
-  await button("语言").click();
-  await click("English");
-  await see("Users & devices");
+  await page.goto(url + "/#/people");
+  await page.getByRole("heading", { name: "报备单" }).waitFor();
   assert.deepEqual(errors, []);
   console.log("Dashboard E2E passed");
 } finally {

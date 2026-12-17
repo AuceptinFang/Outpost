@@ -1,28 +1,31 @@
-import {
-  Button,
-  Dialog,
-  DialogContent,
-  DialogHeader,
-  DialogTitle,
-  DialogDescription,
-  DialogFooter,
-  Table,
-  TableRow,
-  TableBody,
-  TableHead,
-  TableHeader,
-  TableCell,
-} from "@lexmount.com/abyss-ui";
-import { type ReactNode, useState } from "react";
-import { type Snapshot } from "./api";
-import { useText } from "./i18n";
+import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type Snapshot, message } from "./api";
 
 export function useUser(data: Snapshot) {
-  const { t } = useText();
   const names = new Map(
-    data.users.map((u) => [u.id, u.local ? t("operator") : u.subject]),
+    data.users.map((u) => [u.id, u.local ? "本机管理员" : u.subject]),
   );
   return (id: number) => names.get(id) ?? "#" + id;
+}
+
+export function PageHead({
+  title,
+  note,
+  children,
+}: {
+  title: string;
+  note?: ReactNode;
+  children?: ReactNode;
+}) {
+  return (
+    <div className="page-head">
+      <div>
+        <h1>{title}</h1>
+        {note && <p className="muted">{note}</p>}
+      </div>
+      {children}
+    </div>
+  );
 }
 
 export function Records<T extends { id: number }>({
@@ -30,72 +33,130 @@ export function Records<T extends { id: number }>({
   head,
   row,
   empty,
-  limit = 10,
+  className,
+  limit = 12,
 }: {
   items: T[];
-  head: string[];
+  head: { label: string; className?: string }[];
   row: (item: T) => ReactNode;
   empty: ReactNode;
+  className?: string;
   limit?: number;
 }) {
-  const { t } = useText();
   const [requested, setPage] = useState(0);
   const count = Math.ceil(items.length / limit);
   const page = Math.min(requested, Math.max(0, count - 1));
   return (
-    <>
-      <Table>
-        <TableHeader>
-          <TableRow>
-            {head.map((label, i) => (
-              <TableHead key={i}>{label}</TableHead>
+    <div className={"sheet " + (className ?? "")}>
+      <table>
+        <thead>
+          <tr>
+            {head.map((h) => (
+              <th key={h.label} className={h.className}>
+                {h.label}
+              </th>
             ))}
-          </TableRow>
-        </TableHeader>
-        <TableBody>
+          </tr>
+        </thead>
+        <tbody>
           {items.slice(page * limit, (page + 1) * limit).map((item) => (
-            <TableRow key={item.id}>{row(item)}</TableRow>
+            <tr key={item.id}>{row(item)}</tr>
           ))}
           {!items.length && (
-            <TableRow className="hover:bg-transparent">
-              <TableCell
-                className="text-center text-muted-foreground py-10 whitespace-normal"
-                colSpan={head.length}
-              >
+            <tr>
+              <td className="empty" colSpan={head.length}>
                 {empty}
-              </TableCell>
-            </TableRow>
+              </td>
+            </tr>
           )}
-        </TableBody>
-      </Table>
+        </tbody>
+      </table>
       {count > 1 && (
-        <div className="flex justify-end items-center gap-3 mt-4 text-sm">
-          <Button
-            variant="outline"
-            size="sm"
+        <div className="pager">
+          <button
+            className="btn small"
             disabled={!page}
             onClick={() => setPage(page - 1)}
           >
-            {t("prev")}
-          </Button>
-          {page + 1} / {count}
-          <Button
-            variant="outline"
-            size="sm"
+            上一页
+          </button>
+          <span>
+            {page + 1} / {count}
+          </span>
+          <button
+            className="btn small"
             disabled={page + 1 >= count}
             onClick={() => setPage(page + 1)}
           >
-            {t("next")}
-          </Button>
+            下一页
+          </button>
         </div>
       )}
-    </>
+    </div>
   );
+}
+
+/** A native modal dialog: focus trap, Esc and the backdrop close it. */
+export function Modal({
+  title,
+  note,
+  close,
+  busy = false,
+  children,
+}: {
+  title: ReactNode;
+  note?: ReactNode;
+  close: () => void;
+  busy?: boolean;
+  children: ReactNode;
+}) {
+  const ref = useRef<HTMLDialogElement>(null);
+  // Only a press that starts and ends on the backdrop closes the dialog,
+  // so selecting text in a field and releasing outside keeps it open.
+  const pressed = useRef(false);
+  useEffect(() => {
+    const dialog = ref.current;
+    if (dialog && !dialog.open) dialog.showModal();
+    return () => dialog?.close();
+  }, []);
+  return (
+    <dialog
+      ref={ref}
+      className="modal"
+      onCancel={(e) => {
+        e.preventDefault();
+        if (!busy) close();
+      }}
+      onMouseDown={(e) => {
+        pressed.current = e.target === ref.current;
+      }}
+      onClick={(e) => {
+        if (pressed.current && e.target === ref.current && !busy) close();
+      }}
+    >
+      <div className="modal-body">
+        <header>
+          <h2>{title}</h2>
+          {note && <p className="muted">{note}</p>}
+        </header>
+        {children}
+      </div>
+    </dialog>
+  );
+}
+
+export function Failure({ error }: { error: unknown }) {
+  return error ? (
+    <p className="notice" role="alert">
+      {message(error)}
+    </p>
+  ) : null;
 }
 
 export function Confirm({
   title,
   description,
+  action,
   close,
   confirm,
   pending,
@@ -103,38 +164,23 @@ export function Confirm({
 }: {
   title: string;
   description: string;
+  action: string;
   close: () => void;
   confirm: () => void;
   pending: boolean;
   failure: unknown;
 }) {
-  const { t, error } = useText();
   return (
-    <Dialog
-      open
-      onOpenChange={(v) => {
-        if (!v && !pending) close();
-      }}
-    >
-      <DialogContent>
-        <DialogHeader>
-          <DialogTitle>{title}</DialogTitle>
-          <DialogDescription>{description}</DialogDescription>
-        </DialogHeader>
-        {failure != null && (
-          <p className="notice" role="alert">
-            {error(failure)}
-          </p>
-        )}
-        <DialogFooter>
-          <Button variant="outline" disabled={pending} onClick={close}>
-            {t("cancel")}
-          </Button>
-          <Button disabled={pending} onClick={confirm}>
-            {t("confirm")}
-          </Button>
-        </DialogFooter>
-      </DialogContent>
-    </Dialog>
+    <Modal title={title} note={description} close={close} busy={pending}>
+      <Failure error={failure} />
+      <footer>
+        <button className="btn" disabled={pending} onClick={close}>
+          取消
+        </button>
+        <button className="btn danger" disabled={pending} onClick={confirm}>
+          {action}
+        </button>
+      </footer>
+    </Modal>
   );
 }
