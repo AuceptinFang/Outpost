@@ -854,7 +854,7 @@ mod tests {
         let gw_sk = StaticSecret::random_from_rng(OsRng);
         let gw_pk = PublicKey::from(&gw_sk);
 
-        let tunnel_ip = Ipv4Addr::new(100, 126, 0, 2);
+        let tunnel_ip = tunnel_ipv4(1).unwrap();
         let allowed_dst = Ipv4Addr::new(198, 51, 100, 7);
         let denied_dst = Ipv4Addr::new(203, 0, 113, 9);
 
@@ -896,7 +896,7 @@ mod tests {
         assert!(client.handle_outbound(&make_pkt(tunnel_ip, denied_dst))?.is_none());
         assert!(
             client
-                .handle_outbound(&make_pkt(Ipv4Addr::new(100, 126, 0, 9), allowed_dst))?
+                .handle_outbound(&make_pkt(tunnel_ipv4(8).unwrap(), allowed_dst))?
                 .is_none()
         );
 

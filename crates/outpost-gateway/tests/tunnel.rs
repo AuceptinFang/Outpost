@@ -185,7 +185,7 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
     assert_eq!(gateway.stats().tx_packets, 1);
 
     // 5. Spoofed source IP is dropped even over an authenticated WireGuard session.
-    let spoofed = build_ipv4_udp(Ipv4Addr::new(100, 126, 0, 99), allowed_narrow, b"spoof");
+    let spoofed = build_ipv4_udp(tunnel_ipv4(98).unwrap(), allowed_narrow, b"spoof");
     let TunnResult::WriteToNetwork(enc_spoof) = client.encapsulate(&spoofed, &mut buf) else {
         panic!("expected encrypted spoof packet");
     };

@@ -1,19 +1,19 @@
 //! Control-plane messages. Pairing secrets are never part of a status snapshot.
+use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
-pub const GATEWAY_TUNNEL_IP: Ipv4Addr = Ipv4Addr::new(100, 126, 0, 1);
-pub const TUNNEL_PREFIX: u8 = 16;
+// Keep the pool outside the shared address space used by Tailscale.
+pub const TUNNEL_NETWORK: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(10, 126, 0, 0), 16);
+pub const GATEWAY_TUNNEL_IP: Ipv4Addr = Ipv4Addr::from_bits(TUNNEL_NETWORK.addr().to_bits() + 1);
+pub const TUNNEL_PREFIX: u8 = TUNNEL_NETWORK.prefix_len();
 pub const TUNNEL_MTU: u16 = 1280;
 
-/// Deterministic per-device IPv4 tunnel address in `100.126.0.0/16`
-/// (`100.126.0.2` through `100.126.255.254`).
+/// Device IDs start at one, immediately after the reserved gateway address.
 pub fn tunnel_ipv4(device_id: i64) -> Option<Ipv4Addr> {
     let offset = u32::try_from(device_id).ok()?;
-    if !(1..=65_533).contains(&offset) {
-        return None;
-    }
-    Some(Ipv4Addr::from(u32::from(GATEWAY_TUNNEL_IP) + offset))
+    let ip = Ipv4Addr::from_bits(GATEWAY_TUNNEL_IP.to_bits().checked_add(offset)?);
+    (offset > 0 && ip < TUNNEL_NETWORK.broadcast()).then_some(ip)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -63,12 +63,22 @@ pub struct DeviceConfig {
 }
 
 #[test]
+fn tunnel_network_avoids_shared_addresses_and_public_targets() {
+    let shared: Ipv4Net = "100.64.0.0/10".parse().unwrap();
+    assert!(!shared.contains(&TUNNEL_NETWORK) && !TUNNEL_NETWORK.contains(&shared));
+    assert!(TUNNEL_NETWORK.addr().is_private());
+    assert!(!crate::is_public(&crate::Range::new(TUNNEL_NETWORK.into())));
+    assert_eq!(GATEWAY_TUNNEL_IP, Ipv4Addr::new(10, 126, 0, 1));
+}
+
+#[test]
 fn tunnel_ipv4_maps_devices_without_network_or_broadcast() {
     assert_eq!(tunnel_ipv4(0), None);
     assert_eq!(tunnel_ipv4(-1), None);
-    assert_eq!(tunnel_ipv4(1), Some(Ipv4Addr::new(100, 126, 0, 2)));
-    assert_eq!(tunnel_ipv4(65_533), Some(Ipv4Addr::new(100, 126, 255, 254)));
+    assert_eq!(tunnel_ipv4(1), Some(Ipv4Addr::new(10, 126, 0, 2)));
+    assert_eq!(tunnel_ipv4(65_533), Some(Ipv4Addr::new(10, 126, 255, 254)));
     assert_eq!(tunnel_ipv4(65_534), None);
+    assert_eq!(tunnel_ipv4(i64::from(u32::MAX)), None);
 }
 
 #[test]

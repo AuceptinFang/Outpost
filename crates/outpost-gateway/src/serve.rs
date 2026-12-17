@@ -143,7 +143,7 @@ impl NatGuard {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
             "invalid --nat-out interface name"
         );
-        let subnet = format!("{GATEWAY_TUNNEL_IP}/{TUNNEL_PREFIX}");
+        let subnet = outpost_protocol::device::TUNNEL_NETWORK;
         let rules = format!(
             "add table ip {NAT_TABLE}\n\
              flush table ip {NAT_TABLE}\n\
