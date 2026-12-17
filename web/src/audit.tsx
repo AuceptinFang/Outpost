@@ -57,7 +57,7 @@ export function Audit({ data }: { data: Snapshot }) {
           <CardContent className="grid gap-2 text-sm">
             <div className="flex flex-wrap items-center gap-x-6 gap-y-2">
               <span>
-                网关上报　
+                出口上报　
                 {!gateway
                   ? "尚未收到"
                   : data.now - gateway > 30
