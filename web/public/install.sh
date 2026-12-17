@@ -25,6 +25,7 @@ main() {
     arm64|aarch64) arch=arm64 ;;
     *) fail '仅提供 x86_64 和 ARM64 安装包。' ;;
   esac
+  unset OUTPOST_CLIENT_DIR
   prefix=/opt/outpost
   link=/usr/local/bin/outpost-client
   if [ "$server" != --check ]; then
@@ -80,7 +81,12 @@ main() {
   if [ ! -L "$link" ]; then sudo ln -s "$prefix/outpost-client" "$link"; fi
   sudo "$prefix/outpost-client" install
   printf '使用 outpost-client status 查看状态。\n'
-  unset OUTPOST_CLIENT_DIR
+  attempts=0
+  until "$prefix/outpost-client" status --json >/dev/null 2>&1; do
+    attempts=$((attempts + 1))
+    [ "$attempts" -lt 10 ] || fail '服务尚未就绪，请检查 outpost-client status 后重试。'
+    sleep 1
+  done
   "$prefix/outpost-client" up --server "$server"
 }
 

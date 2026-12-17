@@ -13,6 +13,9 @@ if (!$checkOnly -and !$admin.IsInRole([Security.Principal.WindowsBuiltInRole]::A
 }
 $dest = Join-Path $env:ProgramFiles 'Outpost'
 $cli = Join-Path $dest 'outpost-client.exe'
+if (!$checkOnly -and $env:OUTPOST_CLIENT_DIR) {
+    throw 'Unset OUTPOST_CLIENT_DIR before installing a system service.'
+}
 if (!$checkOnly -and (Get-Service -Name outpostd -ErrorAction SilentlyContinue)) {
     if (!(Test-Path $cli)) { throw 'An existing Outpost service uses a different location.' }
     & $cli up --server $Server
@@ -64,5 +67,11 @@ try {
 } finally {
     Remove-Item -LiteralPath $tmp -Recurse -Force
 }
+for ($attempt = 0; $attempt -lt 10; $attempt++) {
+    & $cli status --json 2>$null | Out-Null
+    if ($LASTEXITCODE -eq 0) { break }
+    Start-Sleep -Seconds 1
+}
+if ($LASTEXITCODE) { throw 'The service is not ready. Check outpost-client status.' }
 & $cli up --server $Server
 if ($LASTEXITCODE) { throw 'Login failed. Retry with outpost-client up --server <url>.' }
