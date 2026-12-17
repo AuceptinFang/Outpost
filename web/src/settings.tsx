@@ -43,7 +43,7 @@ export function Preferences({ data }: { data: Snapshot }) {
   );
   return (
     <form
-      className="max-w-2xl"
+      className="grid gap-4"
       onSubmit={(e) => {
         e.preventDefault();
         write.mutate({ path: "settings", method: "PUT", body: current });
@@ -56,9 +56,12 @@ export function Preferences({ data }: { data: Snapshot }) {
           {!data.viewer.local && (
             <>
               {field("sync_seconds", "客户端同步周期", 120)}
-              <label className="flex items-center justify-between gap-4 py-4 text-sm font-medium">
-                允许注册新设备
+              <div className="flex items-center justify-between gap-4 py-4 text-sm">
+                <label htmlFor="enrollment_open" className="font-medium">
+                  允许注册新设备
+                </label>
                 <input
+                  id="enrollment_open"
                   type="checkbox"
                   className="size-4 accent-primary"
                   checked={current.enrollment_open}
@@ -68,7 +71,7 @@ export function Preferences({ data }: { data: Snapshot }) {
                     setDraft({ ...current, enrollment_open: e.target.checked });
                   }}
                 />
-              </label>
+              </div>
               <div className="grid gap-4 pt-4">
                 <label className="field">
                   网关地址
@@ -103,9 +106,6 @@ export function Preferences({ data }: { data: Snapshot }) {
                     }}
                   />
                 </label>
-                <p className="text-muted-foreground text-xs">
-                  网关信息会同步给已绑定设备。请勿填写私钥。留空两项可取消登记。
-                </p>
               </div>
             </>
           )}

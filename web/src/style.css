@@ -51,46 +51,44 @@ html:lang(zh) {
     "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC",
     sans-serif;
 }
+/* Night: neutral graphite surfaces stepping up in lightness, near-white
+   primary actions, and teal kept to focus rings and small accents. */
 .dark {
-  --background: #0d1413;
-  --foreground: #e6eeec;
-  --card: #121b1a;
-  --card-foreground: #e6eeec;
-  --popover: #172221;
-  --popover-foreground: #e6eeec;
-  --primary: #33b8a5;
-  --primary-foreground: #032420;
-  --secondary: #192523;
-  --secondary-foreground: #e6eeec;
-  --muted: #192523;
-  --muted-foreground: #92a29e;
-  --accent: #1d2b29;
-  --accent-foreground: #e6eeec;
-  --border: #24312f;
-  --input: #2e3d3a;
-  --ring: #4fd1bd;
-  --chart-1: #4fd1bd;
-  --sidebar: #0a100f;
-  --sidebar-foreground: #e6eeec;
-  --sidebar-primary: #33b8a5;
-  --sidebar-primary-foreground: #032420;
-  --sidebar-accent: #172321;
-  --sidebar-accent-foreground: #e6eeec;
-  --sidebar-border: #1b2725;
-  --sidebar-ring: #4fd1bd;
+  --background: #111113;
+  --foreground: #ededef;
+  --card: #18181b;
+  --card-foreground: #ededef;
+  --popover: #1e1e22;
+  --popover-foreground: #ededef;
+  --primary: #ededef;
+  --primary-foreground: #18181b;
+  --secondary: #232327;
+  --secondary-foreground: #ededef;
+  --muted: #232327;
+  --muted-foreground: #a0a0a8;
+  --accent: #26262b;
+  --accent-foreground: #ededef;
+  --border: #2a2a2f;
+  --input: #34343a;
+  --ring: #5fb8aa;
+  --chart-1: #5fb8aa;
+  --sidebar: #0c0c0e;
+  --sidebar-foreground: #ededef;
+  --sidebar-primary: #ededef;
+  --sidebar-primary-foreground: #18181b;
+  --sidebar-accent: #1e1e22;
+  --sidebar-accent-foreground: #ededef;
+  --sidebar-border: #1e1e22;
+  --sidebar-ring: #5fb8aa;
   color-scheme: dark;
 }
 
 [data-slot="sidebar-inset"] {
   min-width: 0;
 }
-/* abyss-ui lights the dark content panel with a violet glow; use teal. */
+/* abyss-ui lights the dark content panel with a violet glow; keep it flat. */
 .dark [data-slot="sidebar-inset"] {
-  background-image: radial-gradient(
-    70% 45% at 50% -10%,
-    rgb(51 184 165 / 0.12),
-    transparent 70%
-  );
+  background-image: none;
 }
 button:not(:disabled),
 [role="button"]:not(:disabled) {

@@ -7,8 +7,8 @@ const actions: Record<Event["action"], string> = {
   device_logout: "设备退出",
   device_revoked: "撤销设备",
   settings: "修改设置",
-  submitted: "提交报备",
-  revoked: "撤销报备",
+  submitted: "新增规则",
+  revoked: "撤销规则",
   disabled: "禁用账号",
   enabled: "启用账号",
 };
@@ -23,35 +23,37 @@ export function Log({ data }: { data: Snapshot }) {
         ? user(e.object_id)
         : e.action === "settings"
           ? "设置 · 第 " + e.object_id + " 版"
-          : "报备单 #" + e.object_id;
+          : "规则 #" + e.object_id;
   return (
-    <Card className="min-w-0">
-      <CardContent>
-        <Records
-          items={data.events}
-          head={[
-            { label: "时间" },
-            ...(actors ? [{ label: "操作人", className: "hide-sm" }] : []),
-            { label: "操作" },
-            { label: "对象" },
-          ]}
-          empty="暂无操作记录"
-          row={(e) => (
-            <>
-              <TableCell>{date(e.occurred_at)}</TableCell>
-              {actors && (
-                <TableCell className="hide-sm max-w-48 truncate">
-                  <bdi title={user(e.actor_id)}>{user(e.actor_id)}</bdi>
+    <>
+      <Card className="min-w-0">
+        <CardContent>
+          <Records
+            items={data.events}
+            head={[
+              { label: "时间" },
+              ...(actors ? [{ label: "操作人", className: "hide-sm" }] : []),
+              { label: "操作" },
+              { label: "对象" },
+            ]}
+            empty="暂无操作记录"
+            row={(e) => (
+              <>
+                <TableCell>{date(e.occurred_at)}</TableCell>
+                {actors && (
+                  <TableCell className="hide-sm max-w-48 truncate">
+                    <bdi title={user(e.actor_id)}>{user(e.actor_id)}</bdi>
+                  </TableCell>
+                )}
+                <TableCell>{actions[e.action]}</TableCell>
+                <TableCell className="max-w-56 truncate">
+                  <bdi>{object(e)}</bdi>
                 </TableCell>
-              )}
-              <TableCell>{actions[e.action]}</TableCell>
-              <TableCell className="max-w-56 truncate">
-                <bdi>{object(e)}</bdi>
-              </TableCell>
-            </>
-          )}
-        />
-      </CardContent>
-    </Card>
+              </>
+            )}
+          />
+        </CardContent>
+      </Card>
+    </>
   );
 }

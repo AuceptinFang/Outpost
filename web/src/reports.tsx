@@ -1,5 +1,6 @@
-import { type ReactNode, useState } from "react";
-import { useSearchParams } from "react-router";
+import { type ReactNode, useEffect, useState } from "react";
+import { Link, useLocation, useSearchParams } from "react-router";
+import { CircleCheck, ClipboardList, Route } from "lucide-react";
 import {
   Badge,
   Button,
@@ -16,6 +17,7 @@ import {
   type Snapshot,
   type State,
   date,
+  entries,
   states,
   status,
   useWrite,
@@ -25,6 +27,7 @@ import {
   Confirm,
   Facts,
   Failure,
+  Hint,
   Modal,
   Records,
   useUser,
@@ -38,116 +41,190 @@ const badges = {
   revoked: "secondary",
 } as const;
 
-export function Reports({ data }: { data: Snapshot }) {
+export function Reports({
+  data,
+  history = false,
+  closeForm,
+}: {
+  data: Snapshot;
+  history?: boolean;
+  closeForm?: () => void;
+}) {
   const user = useUser(data);
-  const owners = data.viewer.admin && !data.viewer.local;
+  const owners = history && data.viewer.admin && !data.viewer.local;
+  const applications =
+    owners || data.viewer.local
+      ? data.applications
+      : data.applications.filter((r) => r.user_id === data.viewer.id);
+  const EmptyIcon = history ? ClipboardList : Route;
   const [params, setParams] = useSearchParams();
+  const location = useLocation();
   const [search, setSearch] = useState("");
   const [detail, setDetail] = useState<number>();
+  const [saved, setSaved] = useState(false);
+  const creating = !!closeForm;
+  useEffect(() => {
+    if (creating) setSaved(false);
+    if (!saved) return;
+    const timer = window.setTimeout(() => setSaved(false), 5000);
+    return () => window.clearTimeout(timer);
+  }, [saved, creating]);
+  const resetFilters = () => {
+    setSearch("");
+    setParams({}, { replace: true });
+  };
   const requested = params.get("status") as Filter;
   const filter = filters.includes(requested) ? requested : "all";
   const count = (f: Filter) =>
     f === "all"
-      ? data.applications.length
-      : data.applications.filter((r) => status(r, data.now) === f).length;
+      ? applications.length
+      : applications.filter((r) => status(r, data.now) === f).length;
   const q = search.trim().toLowerCase();
-  const records = data.applications.filter(
+  const records = applications.filter(
     (r) =>
       (filter === "all" || status(r, data.now) === filter) &&
       (!q ||
-        [...r.targets, r.reason, owners ? user(r.user_id) : ""].some((s) =>
-          s.toLowerCase().includes(q),
-        )),
+        [
+          ...entries(r),
+          ...r.targets,
+          r.reason,
+          owners ? user(r.user_id) : "",
+        ].some((s) => s.toLowerCase().includes(q))),
   );
   const head: Column[] = [
-    { label: "目标网段" },
+    { label: "路由目标" },
     ...(owners ? [{ label: "提交人", className: "hide-sm" }] : []),
-    { label: "理由", className: "hide-sm" },
+    { label: "用途", className: "hide-sm" },
     { label: "到期时间" },
     { label: "状态" },
   ];
-  const selected = data.applications.find((r) => r.id === detail);
+  const selected = applications.find((r) => r.id === detail);
   return (
-    <Card className="min-w-0">
-      {data.applications.length > 0 && (
-        <div className="card-toolbar flex flex-wrap items-center gap-3 px-6">
-          <ToggleGroup
-            type="single"
-            variant="outline"
-            size="sm"
-            aria-label="按状态筛选"
-            value={filter}
-            onValueChange={(f) => {
-              if (f) setParams(f === "all" ? {} : { status: f });
-            }}
-          >
-            {filters.map((f) => (
-              <ToggleGroupItem key={f} value={f} className="gap-1.5 px-3">
-                {f === "all" ? "全部" : states[f]}
-                <span className="text-muted-foreground tabular-nums">
-                  {count(f)}
-                </span>
-              </ToggleGroupItem>
-            ))}
-          </ToggleGroup>
-          <Input
-            type="search"
-            aria-label="搜索"
-            placeholder="搜索"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            className="h-8 sm:ml-auto sm:max-w-64"
-          />
+    <>
+      {saved && (
+        <div role="status" className="flex items-center gap-2 text-sm">
+          <CircleCheck aria-hidden className="size-4 shrink-0 text-primary" />
+          路由规则已保存。
         </div>
       )}
-      <CardContent>
-        <Records
-          key={filter + q}
-          items={records}
-          head={head}
-          empty={data.applications.length ? "没有符合条件的报备" : "暂无报备单"}
-          row={(r) => {
-            const state = status(r, data.now);
-            return (
-              <>
-                <TableCell>
-                  <button
-                    className="text-primary font-mono hover:underline"
-                    onClick={() => setDetail(r.id)}
-                  >
-                    {r.targets[0] ?? "#" + r.id}
-                  </button>
-                  {r.targets.length > 1 && (
-                    <span className="text-muted-foreground ml-1.5 text-xs">
-                      +{r.targets.length - 1}
+      <Card className="min-w-0">
+        {applications.length === 0 ? (
+          <CardContent className="grid justify-items-center gap-2 py-12 text-center text-sm">
+            <EmptyIcon
+              aria-hidden
+              className="text-muted-foreground mb-2 size-8"
+              strokeWidth={1.5}
+            />
+            <p className="font-medium">暂无路由规则</p>
+            {!history && (
+              <Button variant="link" asChild>
+                <Link to="/guide">查看使用说明</Link>
+              </Button>
+            )}
+          </CardContent>
+        ) : (
+          <>
+            <div className="card-toolbar flex flex-wrap items-center gap-3 px-6">
+              <ToggleGroup
+                type="single"
+                variant="outline"
+                size="sm"
+                aria-label="按状态筛选"
+                value={filter}
+                onValueChange={(f) => {
+                  if (f) setParams(f === "all" ? {} : { status: f });
+                }}
+              >
+                {filters.map((f) => (
+                  <ToggleGroupItem key={f} value={f} className="gap-1.5 px-3">
+                    {f === "all" ? "全部" : states[f]}
+                    <span className="text-muted-foreground tabular-nums">
+                      {count(f)}
                     </span>
-                  )}
-                </TableCell>
-                {owners && (
-                  <TableCell className="hide-sm max-w-40 truncate">
-                    <bdi title={user(r.user_id)}>{user(r.user_id)}</bdi>
-                  </TableCell>
-                )}
-                <TableCell className="hide-sm max-w-72 truncate">
-                  {r.reason}
-                </TableCell>
-                <TableCell>{date(r.expires_at)}</TableCell>
-                <TableCell>
-                  <Status state={state} />
-                </TableCell>
-              </>
-            );
+                  </ToggleGroupItem>
+                ))}
+              </ToggleGroup>
+              <Input
+                type="search"
+                aria-label="搜索"
+                placeholder={
+                  owners ? "搜索目标、用途或提交人" : "搜索目标或用途"
+                }
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                className="h-8 sm:ml-auto sm:max-w-64"
+              />
+            </div>
+            <CardContent>
+              <Records
+                key={location.key + q}
+                items={records}
+                head={head}
+                empty={
+                  <div className="grid justify-items-center gap-1">
+                    没有符合条件的路由规则
+                    <Button variant="link" onClick={resetFilters}>
+                      清除筛选
+                    </Button>
+                  </div>
+                }
+                row={(r) => {
+                  const state = status(r, data.now);
+                  const items = entries(r);
+                  return (
+                    <>
+                      <TableCell className="max-w-64 truncate">
+                        <button
+                          className="text-primary font-mono hover:underline"
+                          onClick={() => setDetail(r.id)}
+                        >
+                          {items[0] ?? "#" + r.id}
+                        </button>
+                        {items.length > 1 && (
+                          <span className="text-muted-foreground ml-1.5 text-xs">
+                            +{items.length - 1}
+                          </span>
+                        )}
+                      </TableCell>
+                      {owners && (
+                        <TableCell className="hide-sm max-w-40 truncate">
+                          <bdi title={user(r.user_id)}>{user(r.user_id)}</bdi>
+                        </TableCell>
+                      )}
+                      <TableCell className="hide-sm max-w-72 truncate">
+                        {r.reason}
+                      </TableCell>
+                      <TableCell>{date(r.expires_at)}</TableCell>
+                      <TableCell>
+                        <Status state={state} />
+                      </TableCell>
+                    </>
+                  );
+                }}
+              />
+            </CardContent>
+          </>
+        )}
+        {selected && (
+          <Details
+            data={data}
+            item={selected}
+            close={() => setDetail(undefined)}
+          />
+        )}
+      </Card>
+      {closeForm && (
+        <NewRule
+          data={data}
+          close={closeForm}
+          onSaved={() => {
+            closeForm();
+            resetFilters();
+            setSaved(true);
           }}
         />
-      </CardContent>
-      {selected && (
-        <Details
-          data={data}
-          item={selected}
-          close={() => setDetail(undefined)}
-        />
       )}
-    </Card>
+    </>
   );
 }
 
@@ -155,21 +232,27 @@ function Status({ state }: { state: State }) {
   return <Badge variant={badges[state]}>{states[state]}</Badge>;
 }
 
-export function NewReport({
+function NewRule({
   data,
   close,
+  onSaved,
 }: {
   data: Snapshot;
   close: () => void;
+  onSaved: () => void;
 }) {
-  const write = useWrite(close);
+  const write = useWrite(onSaved);
   const [accepted, setAccepted] = useState(false);
   return (
-    <Modal title="新建报备" close={close} busy={write.isPending}>
+    <Modal title="新增路由规则" close={close} busy={write.isPending}>
       <form
         className="grid gap-5"
+        onChange={() => {
+          if (write.isError) write.reset();
+        }}
         onSubmit={(e) => {
           e.preventDefault();
+          if (write.isPending || !accepted) return;
           const f = new FormData(e.currentTarget);
           write.mutate({
             path: "applications",
@@ -183,31 +266,40 @@ export function NewReport({
         }}
       >
         <label className="field">
-          目标网段
+          路由目标
           <Input
             name="targets"
+            disabled={write.isPending}
+            autoFocus
+            spellCheck={false}
             required
             maxLength={2500}
-            placeholder="192.0.2.0/24, 198.51.100.8/32"
+            placeholder="192.0.2.0/24, example.com"
             className="font-mono"
           />
+          <Hint>
+            公网 IPv4 地址、网段（/24 至 /32）或域名，用英文逗号分隔。
+          </Hint>
         </label>
         <label className="field">
-          报备理由
+          用途
           <textarea
             required
             name="reason"
+            disabled={write.isPending}
             rows={3}
             maxLength={500}
             className="control"
+            placeholder="说明访问用途，可附工单号"
           />
         </label>
         <label className="field">
-          有效时长（小时）
+          有效时长（小时，最长 {data.settings.max_hours}）
           <Input
             required
             type="number"
             name="hours"
+            disabled={write.isPending}
             min="1"
             max={data.settings.max_hours}
             defaultValue={data.settings.default_hours}
@@ -220,6 +312,7 @@ export function NewReport({
             type="checkbox"
             required
             checked={accepted}
+            disabled={write.isPending}
             onChange={(e) => setAccepted(e.target.checked)}
           />
           我已了解流量将被审计，承诺不开展未经授权的渗透活动。
@@ -235,7 +328,7 @@ export function NewReport({
             取消
           </Button>
           <Button type="submit" disabled={!accepted || write.isPending}>
-            {write.isPending ? "提交中…" : "提交报备"}
+            {write.isPending ? "保存中…" : "保存规则"}
           </Button>
         </DialogFooter>
       </form>
@@ -259,11 +352,16 @@ function Details({
   const [confirm, setConfirm] = useState(false);
   const write = useWrite(close);
   const state = status(r, data.now);
-  if (confirm && own && state === "valid")
+  const targets = entries(r);
+  if (confirm && own && state === "valid") {
+    const summary =
+      targets.length > 1
+        ? `「${targets[0]}」等 ${targets.length} 个目标`
+        : `「${targets[0] ?? "#" + r.id}」`;
     return (
       <Confirm
-        title={"撤销报备 #" + r.id}
-        description="撤销后立即失效。"
+        title={"撤销路由规则 #" + r.id}
+        description={`将撤销${summary}。`}
         action="确认撤销"
         close={() => setConfirm(false)}
         pending={write.isPending}
@@ -273,21 +371,40 @@ function Details({
         }
       />
     );
+  }
+  const hosts = r.hosts ?? [];
+  const typed = targets.slice(hosts.length);
   const rows: [string, ReactNode][] = [
-    ["目标网段", <span className="font-mono">{r.targets.join("\n")}</span>],
-    ["理由", r.reason],
+    ...hosts.map((h): [string, ReactNode] => [
+      "域名",
+      <span className="font-mono">
+        {h.name}
+        <span className="text-muted-foreground">
+          {"\n解析为 " + h.addresses.join(", ")}
+        </span>
+      </span>,
+    ]),
+    ...(typed.length
+      ? [
+          [
+            "路由目标",
+            <span className="font-mono">{typed.join("\n")}</span>,
+          ] as [string, ReactNode],
+        ]
+      : []),
+    ["用途", r.reason],
     ["提交时间", date(r.submitted_at)],
     ["到期时间", date(r.expires_at)],
   ];
   if (data.viewer.admin)
     rows.splice(1, 0, ["提交人", <bdi>{user(r.user_id)}</bdi>]);
   if (r.invalidated_at) rows.push(["撤销时间", date(r.invalidated_at)]);
-  rows.push(["协议版本", r.agreement_version]);
+  rows.push(["承诺版本", r.agreement_version]);
   return (
     <Modal
       title={
         <>
-          报备 #{r.id} <Status state={state} />
+          路由规则 #{r.id} <Status state={state} />
         </>
       }
       close={close}
@@ -299,7 +416,7 @@ function Details({
         </Button>
         {own && state === "valid" && (
           <Button variant="destructive" onClick={() => setConfirm(true)}>
-            撤销报备
+            撤销规则
           </Button>
         )}
       </DialogFooter>

@@ -69,7 +69,7 @@ try {
     });
   const read = async () => await (await api()).json();
   await page.goto(url);
-  await see("暂无报备单");
+  await see("暂无路由规则");
   await capture("home");
   await page.getByRole("link", { name: "设置", exact: true }).first().click();
   await page.getByLabel("单次最长时长").fill("12");
@@ -113,6 +113,14 @@ try {
   for (const change of [
     { targets: "10.0.0.0/24" },
     { targets: "::1/128" },
+    { targets: "fe80::/64" },
+    { targets: "::ffff:10.0.0.1" },
+    { targets: "::ffff:192.0.2.1" },
+    { targets: "2001:db8::/64" },
+    { targets: "2001:db8::1" },
+    { targets: "192.0.2.1, 2001:db8::1/128" },
+    { targets: "2001:db8::/63" },
+    { targets: "*.example.com" },
     { targets: "192.0.2.0/23" },
     { hours: 13 },
     { reason: "  " },
@@ -128,18 +136,21 @@ try {
       400,
     );
   }
-  await click("报备单");
-  await button("新建报备").click();
+  await click("路由规则");
+  await button("新增路由规则").click();
   assert.equal(await page.locator("[name=hours]").inputValue(), "6");
-  await page.locator("[name=targets]").fill("10.0.0.1/32");
+  await page.locator("[name=targets]").fill("2001:db8::/64");
   await page.locator("[name=reason]").fill("本地控制台验收");
-  assert(await button("提交报备").isDisabled());
+  assert(await button("保存规则").isDisabled());
   await page.getByRole("checkbox").check();
-  await button("提交报备").click();
-  await page.getByRole("alert").waitFor();
+  await button("保存规则").click();
+  await page.getByRole("alert").filter({ hasText: "不支持 IPv6" }).waitFor();
+  assert.equal((await read()).applications.length, 0);
   await page.locator("[name=targets]").fill("192.0.2.0/24, 198.51.100.8/32");
+  await page.getByRole("alert").waitFor({ state: "detached" });
   await capture("dialog");
-  await button("提交报备").click();
+  await button("保存规则").click();
+  await see("路由规则已保存。");
   await see("本地控制台验收");
   await stop();
   url = await start();
@@ -155,7 +166,8 @@ try {
   await see("本地控制台验收");
   await capture("withdata");
   await page.getByRole("button", { name: /192\.0\.2\.0/ }).click();
-  await button("撤销报备").click();
+  await button("撤销规则").click();
+  await page.getByText(/等 2 个目标/).waitFor();
   await button("确认撤销").click();
   await see("已撤销");
   assert.equal(
@@ -163,10 +175,46 @@ try {
     409,
   );
   assert.equal((await read()).events.length, 3);
+  // Newly saved rules should be visible even when created from an empty filtered view.
+  await page.goto(url + "/#/?status=expired");
+  const search = page.getByRole("searchbox");
+  await search.fill("找不到的目标");
+  await page.getByText("没有符合条件的路由规则").waitFor();
+  await button("新增路由规则").click();
+  await page.locator("[name=targets]").fill("203.0.113.12");
+  await page.locator("[name=reason]").fill("筛选后新增");
+  await page.getByRole("checkbox").check();
+  await button("保存规则").click();
+  await see("筛选后新增");
+  assert.equal(await search.inputValue(), "");
+  assert(!page.url().includes("status=expired"));
+  // The agent guide is served with the console and the prompt points at it.
+  const guide = await fetch(url + "/agent.md");
+  assert.equal(guide.status, 200);
+  assert.match(await guide.text(), /必须遵守/);
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(url + "/#/guide");
+  await page.getByRole("heading", { name: "使用说明" }).waitFor();
+  await button("复制 AI 提示词").first().click();
+  await see("已复制");
+  const prompt = await page.evaluate(() => navigator.clipboard.readText());
+  assert(prompt.includes(url + "/agent.md"), prompt);
+  assert(prompt.includes("X-Outpost-Console: 1"), prompt);
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto(url + "/#/");
+  await button("新增路由规则").waitFor();
   await capture("mobile");
-  for (const path of ["", "log", "settings"]) {
+  await button("新增路由规则").click();
+  await page.getByRole("dialog").waitFor();
+  assert(
+    await page
+      .getByRole("dialog")
+      .evaluate((el) => el.scrollWidth <= el.clientWidth),
+  );
+  await capture("mobile-rule");
+  await button("取消").click();
+  for (const path of ["", "log", "settings", "guide"]) {
     await page.goto(url + "/#/" + path);
     await page.waitForTimeout(260);
     const ok = await page.evaluate(
@@ -175,7 +223,7 @@ try {
     assert(ok, "mobile overflow on " + path);
   }
   await page.goto(url + "/#/people");
-  await page.getByRole("heading", { name: "报备单" }).waitFor();
+  await page.getByRole("heading", { name: "路由规则" }).waitFor();
   assert.deepEqual(errors, []);
   console.log("Dashboard E2E passed");
 } finally {

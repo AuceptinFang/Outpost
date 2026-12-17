@@ -14,5 +14,13 @@ pub async fn asset(uri: Uri) -> Result<impl IntoResponse, StatusCode> {
     };
     let file = WEB.get_file(path).ok_or(StatusCode::NOT_FOUND)?;
     let mime = mime_guess::from_path(path).first_or_octet_stream();
-    Ok(([(header::CONTENT_TYPE, mime.to_string())], file.contents()))
+    // The bundle is UTF-8. Say so for text, or a browser may guess another
+    // encoding for files without a <meta charset>, such as /agent.md.
+    let content_type =
+        if mime.type_() == mime_guess::mime::TEXT && mime.get_param("charset").is_none() {
+            format!("{mime}; charset=utf-8")
+        } else {
+            mime.to_string()
+        };
+    Ok(([(header::CONTENT_TYPE, content_type)], file.contents()))
 }

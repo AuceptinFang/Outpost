@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { useSearchParams } from "react-router";
 import { useMutation } from "@tanstack/react-query";
 import {
   Badge,
@@ -21,8 +22,14 @@ import { Confirm, Facts, Failure, Modal, Records, useUser } from "./shared";
 
 const platform = (id: string) =>
   ({ windows: "Windows", linux: "Linux", macos: "macOS" })[id] ?? id;
-function Pair({ close }: { close: () => void }) {
-  const [code, setCode] = useState("");
+function Pair({
+  initialCode,
+  close,
+}: {
+  initialCode?: string;
+  close: () => void;
+}) {
+  const [code, setCode] = useState(initialCode ?? "");
   const endSession = useEndSession();
   const lookup = useMutation({
     mutationFn: previewDevice,
@@ -35,13 +42,24 @@ function Pair({ close }: { close: () => void }) {
   const device = lookup.data;
   const busy = lookup.isPending || register.isPending;
   const normalized = code.replace(/[ -]/g, "").toUpperCase();
+  const autoLookedUp = useRef(false);
+  useEffect(() => {
+    if (
+      initialCode &&
+      !autoLookedUp.current &&
+      /^[0-9A-F]{12}$/.test(normalized)
+    ) {
+      autoLookedUp.current = true;
+      lookup.mutate(normalized);
+    }
+  }, [initialCode, normalized, lookup]);
   return (
     <Modal
       title={device ? "确认设备" : "添加设备"}
       description={
         device
-          ? "请核对客户端显示的公钥。只确认你本人发起的配对。"
-          : "在要添加的设备上运行下方命令，输入客户端给出的配对码。配对码 5 分钟内有效。"
+          ? "核对公钥与客户端一致，只确认你本人发起的配对。"
+          : "在设备上运行下方命令，输入显示的配对码。"
       }
       close={close}
       busy={busy}
@@ -114,17 +132,28 @@ function Pair({ close }: { close: () => void }) {
 }
 
 export function Devices({ data }: { data: Snapshot }) {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const rawCode = searchParams.get("code")?.replace(/[ -]/g, "").toUpperCase();
+  const urlCode =
+    rawCode && /^[0-9A-F]{12}$/.test(rawCode) ? rawCode : undefined;
   const [adding, setAdding] = useState(false);
   const [selected, setSelected] = useState<Device>();
   const user = useUser(data);
   const write = useWrite(() => setSelected(undefined));
+  const closePair = () => {
+    setAdding(false);
+    if (searchParams.has("code")) {
+      const next = new URLSearchParams(searchParams);
+      next.delete("code");
+      setSearchParams(next, { replace: true });
+    }
+  };
+  const showPair = adding || Boolean(urlCode && data.settings.enrollment_open);
   return (
     <>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-muted-foreground text-sm">
-          {data.settings.enrollment_open
-            ? "在线状态按最近一次配置同步计算，隧道连接单独判定。"
-            : "管理员已暂停新设备注册。"}
+          {data.settings.enrollment_open ? "" : "管理员已暂停新设备注册。"}
         </p>
         <Button
           disabled={!data.settings.enrollment_open}
@@ -202,7 +231,7 @@ export function Devices({ data }: { data: Snapshot }) {
           />
         </CardContent>
       </Card>
-      {adding && <Pair close={() => setAdding(false)} />}
+      {showPair && <Pair initialCode={urlCode} close={closePair} />}
       {selected && (
         <Confirm
           title="撤销设备"

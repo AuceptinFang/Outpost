@@ -24,6 +24,14 @@ export function useUser(data: Snapshot) {
   return (id: number) => names.get(id) ?? "#" + id;
 }
 
+export function Hint({ children, id }: { children: ReactNode; id?: string }) {
+  return (
+    <span id={id} className="text-muted-foreground text-xs font-normal">
+      {children}
+    </span>
+  );
+}
+
 export type Column = { label: string; className?: string };
 
 export function Records<T extends { id: number }>({
@@ -123,7 +131,7 @@ export function Modal({
         className="max-h-[90dvh] overflow-y-auto"
         {...(description ? {} : { "aria-describedby": undefined })}
       >
-        <DialogHeader>
+        <DialogHeader className="text-left">
           <DialogTitle className="flex items-center gap-3">{title}</DialogTitle>
           {description && <DialogDescription>{description}</DialogDescription>}
         </DialogHeader>
@@ -176,8 +184,8 @@ export function Confirm({
 export function Facts({ rows }: { rows: [string, ReactNode][] }) {
   return (
     <dl className="grid grid-cols-[6rem_minmax(0,1fr)] gap-x-3 gap-y-2.5 text-sm">
-      {rows.map(([name, value]) => (
-        <div className="contents" key={name}>
+      {rows.map(([name, value], i) => (
+        <div className="contents" key={i}>
           <dt className="text-muted-foreground">{name}</dt>
           <dd className="break-all whitespace-pre-wrap">{value}</dd>
         </div>

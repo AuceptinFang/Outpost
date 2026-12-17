@@ -14,7 +14,10 @@ export type Settings = {
 export type Report = {
   id: number;
   user_id: number;
+  /** Every block the gateway matches, host addresses included. */
   targets: string[];
+  /** Host names as submitted, with the addresses they resolved to then. */
+  hosts?: { name: string; addresses: string[] }[];
   reason: string;
   submitted_at: number;
   expires_at: number;
@@ -68,6 +71,8 @@ export type Snapshot = {
   users: Account[];
   devices: Device[];
   events: Event[];
+  /** The viewer's unexpired agent tokens. */
+  agent_tokens?: number;
 };
 
 export type State = "valid" | "expired" | "revoked";
@@ -90,6 +95,19 @@ const stamp = new Intl.DateTimeFormat("zh-CN", {
   minute: "2-digit",
   hour12: false,
 });
+/** What a report covers, as submitted: host names, then the blocks typed in. */
+export function entries(r: Report) {
+  const hosts = r.hosts ?? [];
+  const resolved = new Set(
+    hosts.flatMap((h) =>
+      h.addresses.map((a) => a + (a.includes(":") ? "/128" : "/32")),
+    ),
+  );
+  return [
+    ...hosts.map((h) => h.name),
+    ...r.targets.filter((t) => !resolved.has(t)),
+  ];
+}
 export const date = (seconds: number) => stamp.format(seconds * 1000);
 export function remaining(seconds: number) {
   const minutes = Math.max(1, Math.ceil(seconds / 60));
@@ -105,8 +123,11 @@ const errors: Record<string, string> = {
     "请同时填写有效的网关地址和 32 字节 Base64 公钥，或将两项留空。",
   invalidSettings: "默认时长不能超过单次最长时长，且最长不超过 24 小时。",
   invalidHours: "有效时长超出当前允许的范围。",
-  invalidReason: "请填写 1 至 500 字的理由。",
-  invalidCidr: "请填写非私网 IPv4 的网络起始地址，前缀为 /24 至 /32。",
+  invalidReason: "请填写 1 至 500 字的用途。",
+  invalidCidr:
+    "请填写公网 IPv4 地址、网段（/24 至 /32）或域名。网段须用起始地址，不支持 IPv6。",
+  unresolvedHost: "域名未解析到 IPv4 地址，请检查域名和 A 记录。",
+  privateHost: "域名解析到了私网或保留地址，不能添加。",
   agreementRequired: "请先勾选使用承诺。",
   stale: "记录已被修改，请重试。",
   forbidden: "当前账号没有操作权限。",
@@ -146,6 +167,14 @@ export async function load(): Promise<Snapshot | SignedOut> {
 
 export function logout() {
   return api("/auth/logout", "POST");
+}
+
+/** Issue a token an agent uses as the signed-in user, on route rules only. */
+export async function issueAgentToken(): Promise<{
+  token: string;
+  expires_at: number;
+}> {
+  return (await api("/api/v1/agent-tokens", "POST")).json();
 }
 
 export function useEndSession() {

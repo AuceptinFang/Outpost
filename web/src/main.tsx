@@ -1,4 +1,12 @@
-import { type ReactNode, StrictMode, useEffect, useState } from "react";
+import {
+  type MouseEvent,
+  type ReactNode,
+  StrictMode,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
+import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import {
   HashRouter,
@@ -15,13 +23,17 @@ import {
   useQuery,
 } from "@tanstack/react-query";
 import {
+  BookOpen,
   ClipboardList,
   Monitor,
   History,
+  Plus,
+  Route as RouteIcon,
   Settings,
   Users as People,
 } from "lucide-react";
 import {
+  Badge,
   Button,
   Card,
   CardContent,
@@ -30,15 +42,18 @@ import {
   DashboardHeader,
   DashboardShell,
   DialogFooter,
+  ModeToggleButton,
   Sidebar,
   SidebarContent,
-  SidebarFooter,
   SidebarGroup,
   SidebarHeader,
   SidebarMenu,
   SidebarMenuButton,
   SidebarMenuItem,
+  Tooltip,
+  TooltipContent,
   TooltipProvider,
+  TooltipTrigger,
   useSidebar,
 } from "@lexmount.com/abyss-ui";
 import {
@@ -47,21 +62,103 @@ import {
   type SignedOut,
   useEndSession,
   type Snapshot,
+  useWrite,
 } from "./api";
-import { NewReport, Reports } from "./reports";
+import { Reports } from "./reports";
 import { Log } from "./log";
 import { Preferences } from "./settings";
 import { Devices } from "./devices";
 import { Users } from "./users";
-import { Facts, Modal } from "./shared";
+import { Guide } from "./guide";
+import { CopyPrompt } from "./agent";
+import { Facts, Failure, Modal } from "./shared";
 import "./style.css";
 
-// abyss-ui switches palettes with a `.dark` class; follow the system setting.
+// abyss-ui switches palettes with a `.dark` class. Follow the system until
+// the user picks a mode, then keep their choice.
 const darkScheme = matchMedia("(prefers-color-scheme: dark)");
-const applyScheme = () =>
-  document.documentElement.classList.toggle("dark", darkScheme.matches);
-applyScheme();
-darkScheme.addEventListener("change", applyScheme);
+const prefersDark = () =>
+  localStorage.theme ? localStorage.theme === "dark" : darkScheme.matches;
+const applyScheme = (dark: boolean) =>
+  document.documentElement.classList.toggle("dark", dark);
+applyScheme(prefersDark());
+
+function useDarkMode() {
+  const [dark, setDark] = useState(prefersDark);
+  useEffect(() => {
+    applyScheme(dark);
+  }, [dark]);
+  useEffect(() => {
+    const follow = () => {
+      if (!localStorage.theme) setDark(darkScheme.matches);
+    };
+    darkScheme.addEventListener("change", follow);
+    return () => darkScheme.removeEventListener("change", follow);
+  }, []);
+  // Circular reveal from the pointer, taken from the Abyss dashboard; the
+  // keyframes ship in abyss-ui's stylesheet and honour reduced motion.
+  const busy = useRef(false);
+  const toggle = (event: MouseEvent<HTMLButtonElement>) => {
+    if (busy.current) return;
+    const next = !dark;
+    // A keyboard press has no pointer position: grow from the button.
+    const box = event.currentTarget.getBoundingClientRect();
+    const x = event.detail ? event.clientX : box.left + box.width / 2;
+    const y = event.detail ? event.clientY : box.top + box.height / 2;
+    const root = document.documentElement;
+    root.style.setProperty("--x", (x / innerWidth) * 100 + "%");
+    root.style.setProperty("--y", (y / innerHeight) * 100 + "%");
+    // The new snapshot must already show the new palette and icon.
+    const apply = () => {
+      localStorage.theme = next ? "dark" : "light";
+      applyScheme(next);
+      flushSync(() => setDark(next));
+    };
+    if (!("startViewTransition" in document)) return apply();
+    busy.current = true;
+    document.startViewTransition(apply).finished.finally(() => {
+      busy.current = false;
+    });
+  };
+  return [dark, toggle] as const;
+}
+
+function Gateway({
+  offline,
+  configured,
+}: {
+  offline: boolean;
+  configured: boolean;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <Badge
+          variant="outline"
+          tabIndex={0}
+          role="status"
+          className="text-muted-foreground gap-1.5 font-normal"
+        >
+          <span
+            aria-hidden
+            className={
+              "size-1.5 rounded-full " +
+              (offline ? "bg-destructive" : "bg-muted-foreground/50")
+            }
+          />
+          {offline ? "服务无响应" : configured ? "已配置网关" : "未配置网关"}
+        </Badge>
+      </TooltipTrigger>
+      <TooltipContent>
+        {offline
+          ? "正在重试。"
+          : configured
+            ? "已登记网关地址和公钥。连接状态请在客户端查看。"
+            : "可保存路由规则，配置网关后才能通过网关访问。"}
+      </TooltipContent>
+    </Tooltip>
+  );
+}
 
 function Mark({ className = "size-5" }: { className?: string }) {
   return (
@@ -76,6 +173,16 @@ function Mark({ className = "size-5" }: { className?: string }) {
   );
 }
 
+function pairCodeFromHash(): string | null {
+  const hash = window.location.hash;
+  if (!hash.startsWith("#/devices")) return null;
+  const query = hash.includes("?") ? hash.slice(hash.indexOf("?") + 1) : "";
+  const raw = new URLSearchParams(query).get("code");
+  if (!raw) return null;
+  const normalized = raw.replace(/[ -]/g, "").toUpperCase();
+  return /^[0-9A-F]{12}$/.test(normalized) ? normalized : null;
+}
+
 function Login({ signedOut }: SignedOut) {
   const reason =
     signedOut === "login"
@@ -88,6 +195,17 @@ function Login({ signedOut }: SignedOut) {
     ["failed", "登录未完成，请重试。"],
   ]);
   const error = errors.get(reason ?? "");
+  const pairCode = pairCodeFromHash();
+  const loginHref = pairCode
+    ? `/auth/login?pair=${pairCode}`
+    : window.location.hash.startsWith("#/devices")
+      ? "/auth/login?devices=true"
+      : "/auth/login";
+  useEffect(() => {
+    if (pairCode && !reason) {
+      window.location.replace(loginHref);
+    }
+  }, [pairCode, reason, loginHref]);
   return (
     <main className="bg-background grid min-h-svh place-items-center p-4">
       <Card className="w-full max-w-sm">
@@ -104,15 +222,7 @@ function Login({ signedOut }: SignedOut) {
             </p>
           )}
           <Button asChild>
-            <a
-              href={
-                window.location.hash === "#/devices"
-                  ? "/auth/login?devices=true"
-                  : "/auth/login"
-              }
-            >
-              使用统一身份认证登录
-            </a>
+            <a href={loginHref}>使用统一身份认证登录</a>
           </Button>
         </CardContent>
       </Card>
@@ -127,16 +237,7 @@ type Page = {
   element: ReactNode;
 };
 
-function Navigation({
-  pages,
-  data,
-  offline,
-}: {
-  pages: Page[];
-  data: Snapshot;
-  offline: boolean;
-}) {
-  const { viewer } = data;
+function Navigation({ pages }: { pages: Page[] }) {
   const { pathname } = useLocation();
   const { setOpenMobile } = useSidebar();
   const close = () => setOpenMobile(false);
@@ -174,26 +275,6 @@ function Navigation({
           </nav>
         </SidebarGroup>
       </SidebarContent>
-      <SidebarFooter className="p-3">
-        <div
-          className="text-muted-foreground flex items-center gap-2 px-2 py-1 text-xs"
-          title={"Outpost v" + data.version}
-        >
-          <span
-            className={
-              "size-1.5 rounded-full " +
-              (offline ? "bg-destructive" : "bg-primary")
-            }
-          />
-          {offline
-            ? viewer.local
-              ? "本机服务无响应"
-              : "服务无响应"
-            : viewer.local
-              ? "仅本机 · 网关未连接"
-              : "网关未连接"}
-        </div>
-      </SidebarFooter>
     </Sidebar>
   );
 }
@@ -203,12 +284,19 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
   const { viewer } = data;
   const [showIdentity, setShowIdentity] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [dark, toggleDark] = useDarkMode();
   const pages: Page[] = [
     {
       path: "/",
-      title: "报备单",
-      icon: ClipboardList,
-      element: <Reports data={data} />,
+      title: "路由规则",
+      icon: RouteIcon,
+      element: (
+        <Reports
+          key="mine"
+          data={data}
+          closeForm={creating ? () => setCreating(false) : undefined}
+        />
+      ),
     },
     ...(!viewer.local
       ? [
@@ -222,6 +310,12 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       : []),
     ...(viewer.admin && !viewer.local
       ? [
+          {
+            path: "/reports",
+            title: "全部规则",
+            icon: ClipboardList,
+            element: <Reports key="all" data={data} history />,
+          },
           {
             path: "/users",
             title: "用户",
@@ -246,6 +340,12 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
           },
         ]
       : []),
+    {
+      path: "/guide",
+      title: "使用说明",
+      icon: BookOpen,
+      element: <Guide data={data} />,
+    },
   ];
   const title = pages.find((p) => p.path === pathname)?.title;
   useEffect(() => {
@@ -267,17 +367,34 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
   });
   return (
     <DashboardShell
-      sidebar={<Navigation pages={pages} data={data} offline={offline} />}
+      sidebar={<Navigation pages={pages} />}
       header={
         <DashboardHeader>
-          {!viewer.local && (
+          <CopyPrompt local={viewer.local} className="hidden sm:inline-flex" />
+          <Gateway
+            offline={offline}
+            configured={
+              !!data.settings.gateway_endpoint &&
+              !!data.settings.gateway_public_key
+            }
+          />
+          <ModeToggleButton
+            variant="ghost"
+            isDarkMode={dark}
+            switchToDarkLabel="切换到深色"
+            switchToLightLabel="切换到浅色"
+            onClick={toggleDark}
+          />
+          {viewer.local ? (
+            <span className="px-2 text-sm font-medium">本机管理员</span>
+          ) : (
             <div className="account flex min-w-0 items-center gap-1">
               <Button
                 variant="ghost"
                 size="sm"
                 aria-label="查看当前账号"
                 title={viewer.subject}
-                className="max-w-36 sm:max-w-64"
+                className="max-w-20 sm:max-w-64"
                 onClick={() => setShowIdentity(true)}
               >
                 <bdi className="block min-w-0 truncate">{viewer.subject}</bdi>
@@ -297,7 +414,10 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       title={title}
       headerAction={
         pathname === "/" ? (
-          <Button onClick={() => setCreating(true)}>新建报备</Button>
+          <Button onClick={() => setCreating(true)}>
+            <Plus aria-hidden />
+            新增路由规则
+          </Button>
         ) : null
       }
     >
@@ -307,11 +427,6 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
             退出失败，请重试。
           </p>
         )}
-        {offline && !viewer.local && (
-          <p className="notice" role="alert">
-            无法连接服务，正在重试。
-          </p>
-        )}
         <Routes>
           {pages.map(({ path, element }) => (
             <Route key={path} path={path} element={element} />
@@ -319,23 +434,40 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
       </div>
-      {creating && <NewReport data={data} close={() => setCreating(false)} />}
       {showIdentity && (
-        <Modal title="当前账号" close={() => setShowIdentity(false)}>
-          <Facts
-            rows={[
-              ["角色", viewer.admin ? "管理员" : "普通用户"],
-              ["账号标识", <bdi className="font-mono">{viewer.subject}</bdi>],
-            ]}
-          />
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setShowIdentity(false)}>
-              关闭
-            </Button>
-          </DialogFooter>
-        </Modal>
+        <Identity data={data} close={() => setShowIdentity(false)} />
       )}
     </DashboardShell>
+  );
+}
+
+function Identity({ data, close }: { data: Snapshot; close: () => void }) {
+  const { viewer } = data;
+  const tokens = data.agent_tokens ?? 0;
+  const revoke = useWrite(() => undefined);
+  return (
+    <Modal title="当前账号" close={close} busy={revoke.isPending}>
+      <Facts
+        rows={[
+          ["角色", viewer.admin ? "管理员" : "普通用户"],
+          ["账号标识", <bdi className="font-mono">{viewer.subject}</bdi>],
+          ["AI 口令", tokens ? `${tokens} 个有效` : "无"],
+        ]}
+      />
+      <Failure error={revoke.error} />
+      <DialogFooter>
+        <Button
+          variant="outline"
+          disabled={!tokens || revoke.isPending}
+          onClick={() => revoke.mutate({ path: "agent-tokens/revoke" })}
+        >
+          作废全部口令
+        </Button>
+        <Button variant="outline" onClick={close}>
+          关闭
+        </Button>
+      </DialogFooter>
+    </Modal>
   );
 }
 
@@ -360,7 +492,7 @@ function App() {
     refetchInterval: (q) =>
       q.state.data && "signedOut" in q.state.data
         ? false
-        : window.location.hash === "#/devices"
+        : window.location.hash.startsWith("#/devices")
           ? 5000
           : 15000,
   });

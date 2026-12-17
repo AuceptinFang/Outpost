@@ -55,6 +55,10 @@ try {
       users[0].disabled_at = 301;
       return route.fulfill({ status: 204 });
     }
+    if (pathname === "/api/v1/agent-tokens") {
+      assert.equal(req.method(), "POST");
+      return route.fulfill({ json: { token: "op_test", expires_at: 29100 } });
+    }
     assert.equal(pathname, "/api/v1/console");
     return route.fulfill({
       json: {
@@ -106,33 +110,50 @@ try {
     await fits();
   }
   viewer = { ...users[0], admin: false };
-  for (const route of ["settings", "users", "log"]) {
+  for (const route of ["settings", "users", "log", "reports"]) {
     await page.goto(origin + "/#/" + route);
     await page.waitForURL(origin + "/#/");
-    await page.getByRole("heading", { name: "报备单" }).waitFor();
+    await page.getByRole("heading", { name: "路由规则" }).waitFor();
     await openNavigation();
     assert.deepEqual(await page.locator("nav a").allTextContents(), [
-      "报备单",
+      "路由规则",
       "设备",
+      "使用说明",
     ]);
     await page.keyboard.press("Escape");
     await page.locator("nav a").first().waitFor({ state: "detached" });
   }
+  // In login mode the copied prompt carries a freshly issued token.
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(origin + "/#/guide");
+  await button("复制 AI 提示词").click();
+  await page.getByText("已复制（8 小时内有效）").waitFor();
+  const prompt = await page.evaluate(() => navigator.clipboard.readText());
+  assert(prompt.includes("'op_test'"), prompt);
+  assert(prompt.includes("Authorization: Bearer"), prompt);
+  assert(prompt.includes(origin + "/agent.md"), prompt);
+  await page.goto(origin + "/#/");
   await button("查看当前账号").click();
   await page.getByText("普通用户").waitFor();
   await button("关闭").click();
-  await button("新建报备").waitFor();
+  await button("新增路由规则").waitFor();
   await button("192.0.2.0/24").click();
-  await button("撤销报备").click();
+  await button("撤销规则").click();
   viewer = undefined;
   await button("确认撤销").click();
   await login.waitFor();
   assert.equal(await page.locator("[role=dialog], table, .account").count(), 0);
   viewer = { ...users[1], admin: true };
   await page.reload();
+  await page.getByText("暂无路由规则").waitFor();
+  assert.equal(await button("192.0.2.0/24").count(), 0);
+  await openNavigation();
+  await link("全部规则").click();
+  await page.locator("nav a").first().waitFor({ state: "detached" });
+  assert.equal(await button("新增路由规则").count(), 0);
   await button("192.0.2.0/24").click();
   await button("关闭").waitFor();
-  assert.equal(await button("撤销报备").count(), 0);
+  assert.equal(await button("撤销规则").count(), 0);
   await button("关闭").click();
   await fits();
   await openNavigation();

@@ -16,65 +16,63 @@ export function Users({ data }: { data: Snapshot }) {
   const write = useWrite(close);
   const disabling = pending?.disabled_at == null;
   return (
-    <Card className="min-w-0">
-      <CardContent>
-        <Records
-          items={data.users.filter((account) => !account.local)}
-          head={[{ label: "账号" }, { label: "状态" }, { label: "操作" }]}
-          empty="暂无用户"
-          row={(u) => (
-            <>
-              <TableCell className="max-w-80 truncate">
-                <bdi title={user(u.id)}>{user(u.id)}</bdi>
-              </TableCell>
-              <TableCell>
-                <Badge
-                  variant={u.disabled_at === null ? "secondary" : "outline"}
-                >
-                  {u.disabled_at === null ? "正常" : "已禁用"}
-                </Badge>
-              </TableCell>
-              <TableCell>
-                {u.id === data.viewer.id ? (
-                  <span className="text-muted-foreground">当前账号</span>
-                ) : (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      write.reset();
-                      setPending(u);
-                    }}
+    <>
+      <Card className="min-w-0">
+        <CardContent>
+          <Records
+            items={data.users.filter((account) => !account.local)}
+            head={[{ label: "账号" }, { label: "状态" }, { label: "操作" }]}
+            empty="暂无用户"
+            row={(u) => (
+              <>
+                <TableCell className="max-w-80 truncate">
+                  <bdi title={user(u.id)}>{user(u.id)}</bdi>
+                </TableCell>
+                <TableCell>
+                  <Badge
+                    variant={u.disabled_at === null ? "secondary" : "outline"}
                   >
-                    {u.disabled_at === null ? "禁用" : "启用"}
-                  </Button>
-                )}
-              </TableCell>
-            </>
-          )}
-        />
-      </CardContent>
-      {pending && (
-        <Confirm
-          title={(disabling ? "禁用" : "启用") + "账号 · " + user(pending.id)}
-          description={
-            disabling
-              ? "将注销其控制台会话并撤销所有设备。重新启用后需要重新配对。"
-              : undefined
-          }
-          action={disabling ? "确认禁用" : "确认启用"}
-          close={close}
-          pending={write.isPending}
-          failure={write.error}
-          confirm={() =>
-            write.mutate({
-              path: "users/" + pending.id + "/status",
-              method: "PUT",
-              body: { disabled: pending.disabled_at === null },
-            })
-          }
-        />
-      )}
-    </Card>
+                    {u.disabled_at === null ? "正常" : "已禁用"}
+                  </Badge>
+                </TableCell>
+                <TableCell>
+                  {u.id === data.viewer.id ? (
+                    <span className="text-muted-foreground">当前账号</span>
+                  ) : (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        write.reset();
+                        setPending(u);
+                      }}
+                    >
+                      {u.disabled_at === null ? "禁用" : "启用"}
+                    </Button>
+                  )}
+                </TableCell>
+              </>
+            )}
+          />
+        </CardContent>
+        {pending && (
+          <Confirm
+            title={(disabling ? "禁用" : "启用") + "账号 · " + user(pending.id)}
+            description={disabling ? "将注销其会话并撤销所有设备。" : undefined}
+            action={disabling ? "确认禁用" : "确认启用"}
+            close={close}
+            pending={write.isPending}
+            failure={write.error}
+            confirm={() =>
+              write.mutate({
+                path: "users/" + pending.id + "/status",
+                method: "PUT",
+                body: { disabled: pending.disabled_at === null },
+              })
+            }
+          />
+        )}
+      </Card>
+    </>
   );
 }
