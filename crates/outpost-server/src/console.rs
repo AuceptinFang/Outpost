@@ -1,9 +1,9 @@
-//! Local operator API. Nothing in this module grants network access.
+//! Authenticated console API. Nothing in this module grants network access.
+use crate::auth::Viewer;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, State},
-    http::{HeaderMap, StatusCode, header, uri::Authority},
-    middleware,
+    http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
@@ -17,44 +17,17 @@ const AGREEMENT: &str = "v1";
 
 pub fn router() -> Router<SqlitePool> {
     Router::new()
+        .merge(crate::devices::console_routes())
         .route("/api/v1/console", get(snapshot))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/applications", post(submit))
         .route("/api/v1/applications/{id}/revoke", post(revoke))
         .route("/api/v1/users/{id}/status", put(user_status))
         .layer(DefaultBodyLimit::max(16384))
-        .layer(middleware::from_fn(local_only))
 }
 
-async fn local_only(req: axum::extract::Request, next: middleware::Next) -> Response {
-    let headers = req.headers();
-    if !local_request(headers) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let mut response = next.run(req).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
-}
-
-fn local_request(headers: &HeaderMap) -> bool {
-    let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) else {
-        return false;
-    };
-    let Ok(authority) = host.parse::<Authority>() else {
-        return false;
-    };
-    matches!(authority.host(), "127.0.0.1" | "localhost")
-        && headers.get("x-outpost-console").is_some_and(|v| v == "1")
-        && headers
-            .get(header::ORIGIN)
-            .is_none_or(|v| *v == format!("http://{host}"))
-}
-
-struct Error(StatusCode, &'static str);
-type Api<T> = Result<T, Error>;
+pub(crate) struct Error(pub StatusCode, pub &'static str);
+pub(crate) type Api<T> = Result<T, Error>;
 
 impl From<sqlx::Error> for Error {
     fn from(err: sqlx::Error) -> Self {
@@ -74,6 +47,10 @@ pub struct Settings {
     max_hours: u32,
     default_hours: u32,
     pub audit_minutes: u32,
+    sync_seconds: u32,
+    enrollment_open: bool,
+    gateway_endpoint: String,
+    gateway_public_key: String,
     revision: i64,
 }
 
@@ -106,6 +83,10 @@ struct User {
 struct Device {
     id: i64,
     user_id: i64,
+    name: String,
+    platform: String,
+    last_seen_at: Option<i64>,
+    online: bool,
     registered_at: i64,
     revoked_at: Option<i64>,
 }
@@ -119,6 +100,7 @@ struct Event {
 }
 #[derive(Serialize)]
 struct Snapshot {
+    viewer: Viewer,
     version: &'static str,
     now: i64,
     agreement: &'static str,
@@ -129,18 +111,28 @@ struct Snapshot {
     events: Vec<Event>,
 }
 
-async fn snapshot(State(pool): State<SqlitePool>) -> Api<Json<Snapshot>> {
+async fn snapshot(
+    State(pool): State<SqlitePool>,
+    Extension(viewer): Extension<Viewer>,
+) -> Api<Json<Snapshot>> {
     let mut tx = pool.begin().await?;
+    let scope = if viewer.admin {
+        None
+    } else {
+        Some(viewer.id.ok_or(Error(StatusCode::FORBIDDEN, "forbidden"))?)
+    };
     let settings = sqlx::query_as("SELECT * FROM console_settings WHERE id=1")
         .fetch_one(&mut *tx)
         .await?;
-    let mut applications: Vec<Application> =
-        sqlx::query_as("SELECT * FROM applications ORDER BY id DESC")
-            .fetch_all(&mut *tx)
-            .await?;
+    let mut applications: Vec<Application> = sqlx::query_as(
+        "SELECT * FROM applications WHERE ?1 IS NULL OR user_id=?1 ORDER BY id DESC",
+    )
+    .bind(scope)
+    .fetch_all(&mut *tx)
+    .await?;
     let targets: Vec<(i64,u32,u8)> = sqlx::query_as(
-        "SELECT application_id,network,prefix FROM application_targets ORDER BY application_id DESC,network,prefix"
-    ).fetch_all(&mut *tx).await?;
+        "SELECT application_id,network,prefix FROM application_targets t JOIN applications a ON a.id=t.application_id WHERE ?1 IS NULL OR a.user_id=?1 ORDER BY application_id DESC,network,prefix"
+    ).bind(scope).fetch_all(&mut *tx).await?;
     for (id, network, prefix) in targets {
         if let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) {
             applications[index]
@@ -149,15 +141,20 @@ async fn snapshot(State(pool): State<SqlitePool>) -> Api<Json<Snapshot>> {
         }
     }
     let users =
-        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users ORDER BY id")
-            .bind(LOCAL_ISSUER)
+        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE ?2 IS NULL OR id=?2 ORDER BY id")
+            .bind(LOCAL_ISSUER).bind(scope)
             .fetch_all(&mut *tx)
             .await?;
-    let devices =
-        sqlx::query_as("SELECT id,user_id,registered_at,revoked_at FROM devices ORDER BY id DESC")
-            .fetch_all(&mut *tx)
-            .await?;
-    let events = sqlx::query_as("SELECT * FROM console_events ORDER BY id DESC LIMIT 200")
+    let devices = sqlx::query_as(
+        "SELECT id,user_id,registered_at,revoked_at,name,platform,last_seen_at,
+        (revoked_at IS NULL AND coalesce(online_until,0)>unixepoch()) AS online
+        FROM devices WHERE ?1 IS NULL OR user_id=?1 ORDER BY id DESC",
+    )
+    .bind(scope)
+    .fetch_all(&mut *tx)
+    .await?;
+    let events = sqlx::query_as("SELECT * FROM console_events WHERE ? ORDER BY id DESC LIMIT 200")
+        .bind(viewer.admin)
         .fetch_all(&mut *tx)
         .await?;
     let now = sqlx::query_scalar("SELECT unixepoch()")
@@ -165,6 +162,7 @@ async fn snapshot(State(pool): State<SqlitePool>) -> Api<Json<Snapshot>> {
         .await?;
     tx.commit().await?;
     Ok(Json(Snapshot {
+        viewer,
         version: env!("CARGO_PKG_VERSION"),
         now,
         agreement: AGREEMENT,
@@ -176,7 +174,14 @@ async fn snapshot(State(pool): State<SqlitePool>) -> Api<Json<Snapshot>> {
     }))
 }
 
-async fn operator(conn: &mut SqliteConnection) -> Api<i64> {
+async fn operator(conn: &mut SqliteConnection, viewer: &Viewer) -> Api<i64> {
+    if !viewer.local {
+        return sqlx::query_scalar("SELECT id FROM users WHERE id=? AND disabled_at IS NULL")
+            .bind(viewer.id)
+            .fetch_optional(conn)
+            .await?
+            .ok_or(Error(StatusCode::FORBIDDEN, "forbidden"));
+    }
     sqlx::query("INSERT INTO users(issuer,subject) VALUES (?,'local') ON CONFLICT DO NOTHING")
         .bind(LOCAL_ISSUER)
         .execute(&mut *conn)
@@ -190,7 +195,7 @@ async fn operator(conn: &mut SqliteConnection) -> Api<i64> {
     .ok_or(Error(StatusCode::FORBIDDEN, "forbidden"))
 }
 
-async fn finish(
+pub(crate) async fn finish(
     mut tx: Transaction<'_, Sqlite>,
     actor: i64,
     action: &str,
@@ -207,22 +212,47 @@ async fn finish(
 }
 
 async fn update_settings(
+    Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Json(s): Json<Settings>,
 ) -> Api<StatusCode> {
+    if !viewer.admin {
+        return Err(Error(StatusCode::FORBIDDEN, "forbidden"));
+    }
+    if !crate::devices::valid_gateway(&s.gateway_endpoint, &s.gateway_public_key) {
+        return Err(Error(StatusCode::BAD_REQUEST, "invalidGateway"));
+    }
     if !(1..=24).contains(&s.max_hours)
         || !(1..=s.max_hours).contains(&s.default_hours)
         || !(1..=1440).contains(&s.audit_minutes)
+        || !(5..=120).contains(&s.sync_seconds)
     {
         return Err(Error(StatusCode::BAD_REQUEST, "invalidSettings"));
     }
     let mut tx = pool.begin().await?;
-    let actor = operator(&mut tx).await?;
-    let changed=sqlx::query("UPDATE console_settings SET max_hours=?,default_hours=?,audit_minutes=?,revision=revision+1 WHERE id=1 AND revision=?")
-        .bind(s.max_hours).bind(s.default_hours).bind(s.audit_minutes).bind(s.revision)
-        .execute(&mut *tx).await?;
+    let actor = operator(&mut tx, &viewer).await?;
+    let changed = sqlx::query(
+        "UPDATE console_settings SET max_hours=?, default_hours=?, audit_minutes=?,
+            sync_seconds=?, enrollment_open=?, gateway_endpoint=?, gateway_public_key=?,
+            revision=revision+1 WHERE id=1 AND revision=?",
+    )
+    .bind(s.max_hours)
+    .bind(s.default_hours)
+    .bind(s.audit_minutes)
+    .bind(s.sync_seconds)
+    .bind(s.enrollment_open)
+    .bind(s.gateway_endpoint)
+    .bind(s.gateway_public_key)
+    .bind(s.revision)
+    .execute(&mut *tx)
+    .await?;
     if changed.rows_affected() != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale"));
+    }
+    if !s.enrollment_open {
+        sqlx::query("DELETE FROM device_pairings")
+            .execute(&mut *tx)
+            .await?;
     }
     finish(tx, actor, "settings", s.revision + 1).await
 }
@@ -236,7 +266,11 @@ struct Submission {
     accepted_version: String,
 }
 
-async fn submit(State(pool): State<SqlitePool>, Json(body): Json<Submission>) -> Api<StatusCode> {
+async fn submit(
+    Extension(viewer): Extension<Viewer>,
+    State(pool): State<SqlitePool>,
+    Json(body): Json<Submission>,
+) -> Api<StatusCode> {
     let targets =
         parse_targets(&body.targets).map_err(|_| Error(StatusCode::BAD_REQUEST, "invalidCidr"))?;
     let reason = body.reason.trim();
@@ -247,7 +281,7 @@ async fn submit(State(pool): State<SqlitePool>, Json(body): Json<Submission>) ->
         return Err(Error(StatusCode::BAD_REQUEST, "agreementRequired"));
     }
     let mut tx = pool.begin().await?;
-    let actor = operator(&mut tx).await?;
+    let actor = operator(&mut tx, &viewer).await?;
     let max_hours: u32 = sqlx::query_scalar("SELECT max_hours FROM console_settings WHERE id=1")
         .fetch_one(&mut *tx)
         .await?;
@@ -269,9 +303,13 @@ async fn submit(State(pool): State<SqlitePool>, Json(body): Json<Submission>) ->
     finish(tx, actor, "submitted", id).await
 }
 
-async fn revoke(State(pool): State<SqlitePool>, Path(id): Path<i64>) -> Api<StatusCode> {
+async fn revoke(
+    Extension(viewer): Extension<Viewer>,
+    State(pool): State<SqlitePool>,
+    Path(id): Path<i64>,
+) -> Api<StatusCode> {
     let mut tx = pool.begin().await?;
-    let actor = operator(&mut tx).await?;
+    let actor = operator(&mut tx, &viewer).await?;
     let result=sqlx::query("UPDATE applications SET invalidated_at=unixepoch() WHERE id=? AND user_id=? AND invalidated_at IS NULL AND expires_at>unixepoch()")
         .bind(id).bind(actor).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
@@ -287,12 +325,16 @@ struct UserStatus {
 }
 
 async fn user_status(
+    Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Path(id): Path<i64>,
     Json(body): Json<UserStatus>,
 ) -> Api<StatusCode> {
     let mut tx = pool.begin().await?;
-    let actor = operator(&mut tx).await?;
+    let actor = operator(&mut tx, &viewer).await?;
+    if !viewer.admin || actor == id {
+        return Err(Error(StatusCode::FORBIDDEN, "forbidden"));
+    }
     let changed = sqlx::query(
         "UPDATE users SET disabled_at=CASE WHEN ? THEN unixepoch() END
         WHERE id=? AND issuer<>? AND (disabled_at IS NULL)=?",

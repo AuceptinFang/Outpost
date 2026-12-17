@@ -78,3 +78,5 @@ mod tests {
         );
     }
 }
+
+pub mod device;

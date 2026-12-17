@@ -1,10 +1,12 @@
 //! Loopback-only Outpost control plane.
+mod auth;
 mod console;
 mod db;
+mod devices;
 #[cfg(feature = "embed-web")]
 mod web;
 
-use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
+use axum::{Json, extract::State, http::StatusCode, routing::get};
 use outpost_protocol::Overview;
 use sqlx::SqlitePool;
 use std::{net::Ipv4Addr, path::PathBuf};
@@ -16,17 +18,22 @@ async fn main() -> anyhow::Result<()> {
         .unwrap_or_else(|| PathBuf::from("data"));
     std::fs::create_dir_all(&dir)?;
     let pool = db::open(&dir.join("outpost.sqlite3")).await?;
-    let app = Router::new()
-        .merge(console::router())
-        .route("/healthz", get(health))
-        .route("/api/v1/overview", get(overview))
-        .with_state(pool.clone());
-    #[cfg(feature = "embed-web")]
-    let app = app.fallback(web::asset);
     let port: u16 = std::env::var("OUTPOST_PORT")
         .unwrap_or_else(|_| "8700".into())
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
+    let auth = auth::Auth::load(pool.clone(), listener.local_addr()?.port()).await?;
+    let api = console::router().route("/api/v1/overview", get(overview));
+    let mut app = auth.protect(api);
+    if auth.oidc_enabled() {
+        app = app.merge(devices::client_routes());
+    }
+    let app = app
+        .route("/healthz", get(health))
+        .with_state(pool.clone())
+        .merge(auth.routes());
+    #[cfg(feature = "embed-web")]
+    let app = app.fallback(web::asset);
     eprintln!("Outpost http://{}", listener.local_addr()?);
     axum::serve(listener, app)
         .with_graceful_shutdown(async {

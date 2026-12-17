@@ -1,4 +1,5 @@
-//! Local validation and limited two-device echo test.
+//! Local control CLI, report validation and isolated lab commands.
+mod cli;
 mod lab;
 use std::process::ExitCode;
 
@@ -25,11 +26,12 @@ fn main() -> ExitCode {
             }
         },
         [cmd] if cmd == "--version" => println!("outpost-client {}", env!("CARGO_PKG_VERSION")),
+        [cmd] if cmd == "--help" || cmd == "-h" => println!("{}", cli::HELP),
         _ => {
-            eprintln!(
-                "Usage: outpost-client check <CIDR,...> | lab <mac|arch> <IP:port> | lab-tun <mac|arch> <IP:port> <vm-public-key> | --version"
-            );
-            return ExitCode::from(2);
+            if let Err(err) = cli::run(args) {
+                eprintln!("{err:#}");
+                return ExitCode::FAILURE;
+            }
         }
     }
     ExitCode::SUCCESS

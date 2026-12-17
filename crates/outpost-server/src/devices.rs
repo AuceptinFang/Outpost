@@ -1,0 +1,474 @@
+//! Browser approval binds a pending device to an authenticated user.
+//! Device credentials cannot be used for browser or administrative actions.
+use crate::{
+    auth::Viewer,
+    console::{Api, Error, finish},
+};
+use axum::{
+    Extension, Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+    routing::post,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use openidconnect::CsrfToken;
+use outpost_protocol::device::{DeviceConfig, GatewayIdentity, Pairing, Registration, Scope};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use sqlx::{SqliteConnection, SqlitePool};
+use std::{collections::BTreeMap, net::Ipv4Addr};
+
+pub fn console_routes() -> Router<SqlitePool> {
+    Router::new()
+        .route("/api/v1/devices/preview", post(preview))
+        .route("/api/v1/devices/approve", post(approve))
+        .route("/api/v1/devices/{id}/revoke", post(revoke))
+}
+
+pub fn client_routes() -> Router<SqlitePool> {
+    Router::new()
+        .route("/api/v1/client/register", post(register))
+        .route("/api/v1/client/sync", post(sync))
+        .route("/api/v1/client/pause", post(pause))
+        .route("/api/v1/client/logout", post(logout))
+        .layer(DefaultBodyLimit::max(2048))
+        .layer(axum::middleware::from_fn(
+            |req: axum::extract::Request, next: axum::middleware::Next| async move {
+                // Browser sessions never authorize the machine endpoints.
+                if req.headers().contains_key(header::ORIGIN) {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                let mut res = next.run(req).await;
+                res.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    header::HeaderValue::from_static("no-store"),
+                );
+                res
+            },
+        ))
+}
+
+fn digest(value: &str) -> Vec<u8> {
+    Sha256::digest(value.as_bytes()).to_vec()
+}
+fn bearer(headers: &HeaderMap) -> Api<Vec<u8>> {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|s| s.len() == 43)
+        .map(digest)
+        .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))
+}
+const INVALID: Error = Error(StatusCode::CONFLICT, "invalidPairing");
+fn actor(viewer: &Viewer) -> Api<i64> {
+    viewer
+        .id
+        .filter(|_| !viewer.local)
+        .ok_or(Error(StatusCode::FORBIDDEN, "forbidden"))
+}
+
+async fn register(
+    State(pool): State<SqlitePool>,
+    Json(r): Json<Registration>,
+) -> Api<Json<Pairing>> {
+    let key = STANDARD
+        .decode(&r.public_key)
+        .map_err(|_| Error(StatusCode::BAD_REQUEST, "invalidKey"))?;
+    if key.len() != 32
+        || key.iter().all(|v| *v == 0)
+        || r.name.trim().is_empty()
+        || r.name.chars().count() > 64
+        || r.name.chars().any(char::is_control)
+        || !matches!(r.platform.as_str(), "windows" | "macos" | "linux")
+    {
+        return Err(Error(StatusCode::BAD_REQUEST, "invalidDevice"));
+    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM device_pairings WHERE expires_at<=unixepoch()")
+        .execute(&mut *tx)
+        .await?;
+    let (open, count): (bool, i64) = sqlx::query_as(
+        "SELECT enrollment_open,(SELECT count(*) FROM device_pairings) FROM console_settings WHERE id=1")
+        .fetch_one(&mut *tx).await?;
+    if !open {
+        return Err(Error(StatusCode::FORBIDDEN, "enrollmentClosed"));
+    }
+    if count >= 512 {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "busy"));
+    }
+    let token = CsrfToken::new_random_len(32).secret().clone();
+    let random = CsrfToken::new_random_len(32);
+    let code = format!("{:X}", Sha256::digest(random.secret().as_bytes()))[..12].to_owned();
+    let expires_at = sqlx::query_scalar(
+        "INSERT INTO device_pairings
+        (code_digest,token_digest,public_key,name,platform,expires_at)
+        SELECT ?,?,?,?,?,unixepoch()+300 WHERE NOT EXISTS(SELECT 1 FROM devices WHERE public_key=?)
+        ON CONFLICT DO NOTHING RETURNING expires_at",
+    )
+    .bind(digest(&code))
+    .bind(digest(&token))
+    .bind(&key)
+    .bind(r.name.trim())
+    .bind(r.platform)
+    .bind(&key)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(INVALID)?;
+    tx.commit().await?;
+    Ok(Json(Pairing {
+        code,
+        token,
+        expires_at,
+    }))
+}
+
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+}
+impl Code {
+    fn digest(&self) -> Api<Vec<u8>> {
+        let text = self.code.replace([' ', '-'], "").to_ascii_uppercase();
+        if text.len() != 12 || !text.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return Err(INVALID);
+        }
+        Ok(digest(&text))
+    }
+}
+
+#[derive(Serialize)]
+struct Preview {
+    name: String,
+    platform: String,
+    public_key: String,
+}
+async fn preview(
+    State(pool): State<SqlitePool>,
+    Extension(v): Extension<Viewer>,
+    Json(code): Json<Code>,
+) -> Api<Json<Preview>> {
+    actor(&v)?;
+    let (name, platform, key): (String,String,Vec<u8>) = sqlx::query_as(
+        "SELECT name,platform,public_key FROM device_pairings WHERE code_digest=? AND expires_at>unixepoch()")
+        .bind(code.digest()?).fetch_optional(&pool).await?.ok_or(INVALID)?;
+    Ok(Json(Preview {
+        name,
+        platform,
+        public_key: STANDARD.encode(key),
+    }))
+}
+
+#[derive(Deserialize)]
+struct Confirmation {
+    code: String,
+    public_key: String,
+}
+async fn approve(
+    State(pool): State<SqlitePool>,
+    Extension(v): Extension<Viewer>,
+    Json(req): Json<Confirmation>,
+) -> Api<StatusCode> {
+    let user = actor(&v)?;
+    let key = STANDARD.decode(req.public_key).map_err(|_| INVALID)?;
+    let mut tx = pool.begin().await?;
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO devices(user_id,name,platform,public_key,token_digest,registered_at)
+        SELECT ?,name,platform,public_key,token_digest,unixepoch() FROM device_pairings
+        WHERE code_digest=? AND public_key=? AND expires_at>unixepoch()
+        AND EXISTS(SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)
+        AND (SELECT enrollment_open FROM console_settings WHERE id=1)
+        RETURNING id",
+    )
+    .bind(user)
+    .bind(Code { code: req.code }.digest()?)
+    .bind(&key)
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(INVALID)?;
+    sqlx::query("DELETE FROM device_pairings WHERE public_key=?")
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+    finish(tx, user, "device_added", id).await
+}
+async fn revoke(
+    State(pool): State<SqlitePool>,
+    Extension(v): Extension<Viewer>,
+    Path(id): Path<i64>,
+) -> Api<StatusCode> {
+    let user = actor(&v)?;
+    let mut tx = pool.begin().await?;
+    let result = sqlx::query(
+        "UPDATE devices SET revoked_at=max(registered_at,unixepoch()),online_until=NULL,token_digest=NULL
+        WHERE id=? AND (user_id=? OR ?) AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)")
+        .bind(id).bind(user).bind(v.admin).bind(user).execute(&mut *tx).await?;
+    if result.rows_affected() != 1 {
+        return Err(Error(StatusCode::CONFLICT, "stale"));
+    }
+    finish(tx, user, "device_revoked", id).await
+}
+
+async fn logout(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<StatusCode> {
+    let token = bearer(&headers)?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("DELETE FROM device_pairings WHERE token_digest=?")
+        .bind(&token)
+        .execute(&mut *tx)
+        .await?;
+    let device: Option<(i64,i64)> = sqlx::query_as(
+        "UPDATE devices SET revoked_at=max(registered_at,unixepoch()),online_until=NULL,token_digest=NULL
+        WHERE token_digest=? RETURNING user_id,id").bind(token).fetch_optional(&mut *tx).await?;
+    if let Some((user, id)) = device {
+        return finish(tx, user, "device_logout", id).await;
+    }
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+async fn pause(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<StatusCode> {
+    sqlx::query("UPDATE devices SET online_until=NULL WHERE token_digest=?")
+        .bind(bearer(&headers)?)
+        .execute(&pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(sqlx::FromRow)]
+struct SyncRow {
+    gateway_endpoint: String,
+    gateway_public_key: String,
+    device_id: i64,
+    user_id: i64,
+    subject: String,
+    revision: i64,
+    sync_seconds: u32,
+    server_time: i64,
+}
+
+async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Response> {
+    let token = bearer(&headers)?;
+    let mut tx = pool.begin().await?;
+    let device: Option<SyncRow> = sqlx::query_as(
+        "SELECT d.id AS device_id,d.user_id,u.subject,s.revision,s.sync_seconds,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
+        FROM devices d JOIN users u ON d.user_id=u.id JOIN auth_mode m ON m.issuer=u.issuer
+        JOIN console_settings s ON s.id=1 WHERE d.token_digest=? AND d.revoked_at IS NULL AND u.disabled_at IS NULL")
+        .bind(&token).fetch_optional(&mut *tx).await?;
+    let Some(d) = device else {
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM device_pairings WHERE token_digest=? AND expires_at>unixepoch())")
+            .bind(token).fetch_one(&mut *tx).await?;
+        return Ok(if pending {
+            StatusCode::ACCEPTED
+        } else {
+            StatusCode::UNAUTHORIZED
+        }
+        .into_response());
+    };
+    let scopes = scopes(&mut tx, d.user_id, d.server_time).await?;
+    tx.commit().await?;
+    // Avoid upgrading a stale WAL read transaction. A concurrent revocation wins.
+    let result = sqlx::query(
+        "UPDATE devices SET last_seen_at=unixepoch(),online_until=unixepoch()+?
+        WHERE id=? AND token_digest=? AND revoked_at IS NULL",
+    )
+    .bind(d.sync_seconds * 2 + 5)
+    .bind(d.device_id)
+    .bind(token)
+    .execute(&pool)
+    .await?;
+    if result.rows_affected() != 1 {
+        return Err(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"));
+    }
+    Ok(Json(DeviceConfig {
+        gateway: (!d.gateway_endpoint.is_empty()).then_some(GatewayIdentity {
+            endpoint: d.gateway_endpoint,
+            public_key: d.gateway_public_key,
+        }),
+        device_id: d.device_id,
+        subject: d.subject,
+        revision: d.revision,
+        sync_seconds: d.sync_seconds,
+        server_time: d.server_time,
+        scopes,
+    })
+    .into_response())
+}
+
+// Reports are at most /24. Process one /24 at a time so memory scales with
+// the number of ranges, including when many users submit overlapping reports.
+async fn scopes(conn: &mut SqliteConnection, user: i64, now: i64) -> Api<Vec<Scope>> {
+    let rows: Vec<(u32, u8, Option<i64>)> = sqlx::query_as(
+        "SELECT t.network,t.prefix,
+        CASE WHEN a.invalidated_at IS NULL AND a.expires_at>?2 THEN a.expires_at END
+        FROM applications a JOIN application_targets t ON a.id=t.application_id
+        WHERE a.user_id=?1 AND a.submitted_at<=?2 AND a.submitted_at>?2-86400
+        ORDER BY a.submitted_at,a.id",
+    )
+    .bind(user)
+    .bind(now)
+    .fetch_all(conn)
+    .await?;
+    let mut blocks = BTreeMap::new();
+    for (network, prefix, until) in rows {
+        blocks
+            .entry(network >> 8)
+            .or_insert_with(Vec::new)
+            .push((network as u8, prefix, until));
+    }
+    let mut result = vec![];
+    for (block, entries) in blocks {
+        let mut latest = [None; 256];
+        for (start, prefix, until) in entries {
+            let start = usize::from(start);
+            latest[start..start + (1usize << (32 - prefix))].fill(until);
+        }
+        summarize(&mut result, block << 8, &latest);
+    }
+    Ok(result)
+}
+fn summarize(out: &mut Vec<Scope>, network: u32, values: &[Option<i64>]) {
+    if values.iter().all(|v| v == &values[0]) {
+        if let Some(expires_at) = values[0] {
+            out.push(Scope {
+                cidr: format!("{}/{}", Ipv4Addr::from(network), 32 - values.len().ilog2()),
+                expires_at,
+            });
+        }
+    } else {
+        let mid = values.len() / 2;
+        summarize(out, network, &values[..mid]);
+        summarize(out, network + mid as u32, &values[mid..]);
+    }
+}
+
+pub fn valid_gateway(endpoint: &str, key: &str) -> bool {
+    if endpoint.is_empty() && key.is_empty() {
+        return true;
+    }
+    let Ok(addr) = endpoint.parse::<axum::http::uri::Authority>() else {
+        return false;
+    };
+    if endpoint.contains('@') || !addr.port_u16().is_some_and(|p| p > 0) {
+        return false;
+    }
+    let host = addr.host();
+    let valid_host = host.parse::<std::net::Ipv4Addr>().is_ok()
+        || host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .is_some_and(|s| s.parse::<std::net::Ipv6Addr>().is_ok())
+        || (host.len() <= 253
+            && host.bytes().any(|c| c.is_ascii_alphabetic())
+            && host.split('.').all(|part| {
+                !part.is_empty()
+                    && part.len() <= 63
+                    && !part.starts_with('-')
+                    && !part.ends_with('-')
+                    && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+            }));
+    valid_host
+        && STANDARD
+            .decode(key)
+            .is_ok_and(|v| v.len() == 32 && v.iter().any(|b| *b != 0))
+}
+
+#[test]
+fn gateway_settings_are_a_pair() {
+    let key = STANDARD.encode([9; 32]);
+    assert!(valid_gateway("", ""));
+    assert!(valid_gateway("gateway.example:1234", &key));
+    for bad in [
+        "",
+        "http://host:80",
+        "host:0",
+        "user@host:80",
+        "-host:53",
+        "host",
+        "bad host:70000",
+    ] {
+        assert!(!valid_gateway(bad, &key));
+    }
+    assert!(!valid_gateway("gateway.example:1234", ""));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn expired_pairing_and_replayed_approval_never_register_another_device()
+    -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = crate::db::open(&tmp.path().join("test.db")).await?;
+        sqlx::query("INSERT INTO users(issuer, subject) VALUES ('test','owner')")
+            .execute(&db)
+            .await?;
+        let viewer = Viewer {
+            id: Some(1),
+            subject: "owner".into(),
+            admin: false,
+            local: false,
+        };
+        for n in [1, 2] {
+            let key = STANDARD.encode([n; 32]);
+            let Json(pair) = register(
+                State(db.clone()),
+                Json(Registration {
+                    public_key: key.clone(),
+                    name: "lab".into(),
+                    platform: "linux".into(),
+                }),
+            )
+            .await
+            .map_err(|_| anyhow::anyhow!("registration failed"))?;
+            if n == 1 {
+                sqlx::query("UPDATE device_pairings SET expires_at=unixepoch()")
+                    .execute(&db)
+                    .await?;
+            }
+            for attempt in 0..2 {
+                let approved = approve(
+                    State(db.clone()),
+                    Extension(viewer.clone()),
+                    Json(Confirmation {
+                        code: pair.code.clone(),
+                        public_key: key.clone(),
+                    }),
+                )
+                .await;
+                assert_eq!(approved.is_ok(), n == 2 && attempt == 0);
+            }
+        }
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(count, 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn expired_overlap_does_not_recover_the_older_scope() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = crate::db::open(&tmp.path().join("test.db")).await?;
+        let mut conn = db.acquire().await?;
+        sqlx::raw_sql("INSERT INTO users(issuer,subject) VALUES ('test','owner');
+            INSERT INTO applications(user_id,reason,agreement_version,accepted_at,submitted_at,expires_at)
+            VALUES(1,'test','v1',0,0,80),(1,'test','v1',0,10,40);
+            INSERT INTO application_targets VALUES (1,0xc0000200,24),(2,0xc0000280,25);")
+            .execute(&mut *conn).await?;
+        let read = |v: Api<Vec<Scope>>| v.map_err(|_| anyhow::anyhow!("scope read failed"));
+        assert_eq!(read(scopes(&mut conn, 1, 9).await)?[0].cidr, "192.0.2.0/24");
+        assert_eq!(read(scopes(&mut conn, 1, 10).await)?.len(), 2);
+        assert_eq!(
+            read(scopes(&mut conn, 1, 40).await)?,
+            vec![Scope {
+                cidr: "192.0.2.0/25".into(),
+                expires_at: 80
+            }]
+        );
+        assert!(read(scopes(&mut conn, 1, 80).await)?.is_empty());
+        Ok(())
+    }
+}
