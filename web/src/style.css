@@ -1,0 +1,52 @@
+:root {
+  font-family: system-ui, sans-serif;
+  color: #172630;
+  background: #f4f7f8;
+  font-variant-numeric: tabular-nums;
+}
+body, h1, h2, dl, dd { margin: 0; }
+.wrap { width: min(1024px, 90%); margin: auto; }
+header { background: #112531; color: white; }
+header div, .heading, .refresh, dl div { display: flex; align-items: center; }
+header div { height: 72px; gap: 10px; }
+header strong { font-size: 21px; letter-spacing: -.7px; }
+header span { color: #b3c2c9; margin-left: auto; font-size: 14px; }
+.heading, dl div { justify-content: space-between; }
+.heading { margin: 55px 0 24px; }
+h1 { font-size: 28px; }
+h2 { font-size: 17px; margin-bottom: 14px; }
+.refresh { gap: 16px; }
+time, footer { color: #596974; font-size: 13px; }
+button {
+  padding: 8px 20px; font: inherit; font-size: 14px;
+  border: 1px solid #cbd7da; border-radius: 8px;
+  background: white; color: inherit; cursor: pointer;
+}
+button:hover { background: #e9f8f5; border-color: #39857c; }
+button:disabled { opacity: .6; }
+.stats, section {
+  border: 1px solid #dae3e6; border-radius: 14px;
+  background: white; padding: 26px;
+}
+.stats, .columns { display: grid; grid-template-columns: repeat(4,1fr); }
+.stats div { display: block; border-right: 1px solid #e4ebed; padding-left: 26px; }
+.stats div:first-child { padding-left: 0; }
+.stats div:last-child { border: none; }
+.stats dd { margin-top: 6px; font-size: 36px; font-weight: 600; }
+.stats div:nth-child(2) dd, .ready { color: #087467; }
+.columns { grid-template-columns: 1fr 1fr; gap: 20px; margin: 20px 0; }
+section dl div { border-top: 1px solid #eef1f2; padding: 16px 0; }
+section dl div:last-child { padding-bottom: 0; }
+dl { font-size: 14px; }
+dt { color: #526572; }
+footer { margin: 24px 0; }
+@media (max-width: 640px) {
+  .columns { grid-template-columns: 1fr; }
+  .stats { grid-template-columns: 1fr 1fr; row-gap: 24px; }
+  .stats div:nth-child(odd) { padding: 0; }
+  .stats div:nth-child(even) { border: none; }
+  .heading { margin: 28px 0 18px; }
+  h1 { font-size: 22px; }
+  .refresh { gap: 8px; }
+  button { padding: 6px 12px; }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "outpost",
+  "private": true,
+  "engines": { "pnpm": ">=10", "node": ">=22.12" },
+  "scripts": {
+    "build": "pnpm --filter @outpost/web build && cargo build --locked --release --workspace --features embed-web",
+    "dev": "pnpm --filter @outpost/web dev",
+    "start": "pnpm --filter @outpost/web build && cargo run --locked -p outpost-server --features embed-web"
+  }
+}

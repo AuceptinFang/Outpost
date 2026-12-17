@@ -1,0 +1,11 @@
+/target/
+node_modules/
+/web/dist/
+/data/
+*.db
+*.sqlite*
+*.db-*
+.env
+.env.*
+!.env.example
+.DS_Store

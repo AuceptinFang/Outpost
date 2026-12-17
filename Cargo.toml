@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["crates/outpost-*"]
+default-members = ["crates/outpost-server"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+outpost-protocol = { path = "crates/outpost-protocol" }
+outpost-audit = { path = "crates/outpost-audit" }
+anyhow = "1"
+axum = "0.8"
+include_dir = "0.7"
+ipnet = "2"
+mime_guess = "2"
+serde = { version = "1", features = ["derive"] }
+sqlx = { version = "0.9", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
