@@ -1,0 +1,35 @@
+name: Console and integration
+on:
+  push:
+    branches: ["**"]
+    paths-ignore: ["docs/**", "README.md"]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CHROME: /usr/bin/google-chrome
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+          package-manager-cache: false
+      - run: npm install --global pnpm@12.6.0
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --dir web build
+      - run: node web/tests/oidc.mjs
+      - run: sh tests/installer.sh
+      - run: rustup update stable --no-self-update
+      - run: cargo +stable build --locked --workspace --all-features
+      - run: cargo +stable test --locked --workspace --all-features
+      - run: node web/tests/console.mjs
+      - run: TEST_DEVICES=1 node tests/oidc.mjs
