@@ -1,5 +1,7 @@
 //! Policy diagnostics and resident WireGuard gateway daemon.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
+mod audit;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
 
 use outpost_gateway::{Decision, check};

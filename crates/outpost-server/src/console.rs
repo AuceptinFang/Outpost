@@ -24,6 +24,7 @@ pub fn router() -> Router<SqlitePool> {
         .merge(crate::devices::console_routes())
         .merge(crate::agent::routes())
         .route("/api/v1/console", get(snapshot))
+        .route("/api/v1/audit", get(crate::audit::list))
         .route("/api/v1/settings", put(update_settings))
         .route("/api/v1/applications", post(submit))
         .route("/api/v1/applications/{id}/revoke", post(revoke))
@@ -274,7 +275,7 @@ async fn update_settings(
     {
         return Err(Error(StatusCode::BAD_REQUEST, "invalidSettings"));
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
     let changed = sqlx::query(
         "UPDATE console_settings SET max_hours=?, default_hours=?, audit_minutes=?,
@@ -314,6 +315,7 @@ struct Submission {
 }
 
 async fn submit(
+    Extension(targets): Extension<crate::audit::Targets>,
     Extension(changes): Extension<Changes>,
     Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
@@ -344,7 +346,7 @@ async fn submit(
     // Resolve before the transaction so no lookup holds the database.
     let hosts = resolve(&names).await?;
     blocks.extend(hosts.iter().flat_map(|(_, found)| found.iter().copied()));
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
     let max_hours: u32 = sqlx::query_scalar("SELECT max_hours FROM console_settings WHERE id=1")
         .fetch_one(&mut *tx)
@@ -377,6 +379,7 @@ async fn submit(
                 .await?;
         }
     }
+    crate::audit::report(&mut tx, targets, id, "submitted").await?;
     let status = finish(tx, actor, "submitted", id).await?;
     let _ = changes.send(Change::User(actor));
     Ok(status)
@@ -410,18 +413,20 @@ async fn resolve(names: &[String]) -> Api<Vec<(String, Vec<Range>)>> {
 }
 
 async fn revoke(
+    Extension(targets): Extension<crate::audit::Targets>,
     Extension(changes): Extension<Changes>,
     Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Path(id): Path<i64>,
 ) -> Api<StatusCode> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
     let result=sqlx::query("UPDATE applications SET invalidated_at=unixepoch() WHERE id=? AND user_id=? AND invalidated_at IS NULL AND expires_at>unixepoch()")
         .bind(id).bind(actor).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale"));
     }
+    crate::audit::report(&mut tx, targets, id, "revoked").await?;
     let status = finish(tx, actor, "revoked", id).await?;
     let _ = changes.send(Change::User(actor));
     Ok(status)
@@ -440,7 +445,7 @@ async fn user_status(
     Path(id): Path<i64>,
     Json(body): Json<UserStatus>,
 ) -> Api<StatusCode> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
     if !viewer.admin || actor == id {
         return Err(Error(StatusCode::FORBIDDEN, "forbidden"));

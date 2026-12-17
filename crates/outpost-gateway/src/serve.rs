@@ -326,6 +326,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
     });
 
+    let audit = crate::audit::Reporter::start(&cfg.db);
+    let mut audit_tick = time::interval(Duration::from_secs(5));
+    audit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut policy_tick = time::interval(POLICY_REFRESH);
     policy_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut wg_tick = time::interval(TIMER_TICK);
@@ -362,6 +365,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                     eprintln!("policy refresh failed, all peers removed: {err}");
                 }
             }
+            _ = audit_tick.tick() => audit.flush(&mut engine.audit),
             _ = wg_tick.tick() => {
                 for (dst, pkt) in engine.tick_timers() {
                     let _ = udp.send_to(&pkt, dst).await;
@@ -394,6 +398,7 @@ pub async fn run(args: &[String]) -> Result<()> {
     let _ = interrupt.trigger();
     drop(tun_rx);
     let _ = reader.join();
+    audit.shutdown(&mut engine.audit).await;
     let _ = db.close().await;
     Ok(())
 }

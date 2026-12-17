@@ -1,5 +1,6 @@
 //! Loopback-only Outpost control plane.
 mod agent;
+mod audit;
 mod auth;
 mod console;
 mod db;
@@ -24,6 +25,7 @@ async fn main() -> anyhow::Result<()> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let auth = auth::Auth::load(pool.clone(), listener.local_addr()?.port()).await?;
+    let targets = audit::start(&pool, &dir.join("outpost.sqlite3"))?;
     let changes = tokio::sync::broadcast::Sender::new(128);
     let api = console::router().route("/api/v1/overview", get(overview));
     let mut app = auth.protect(api);
@@ -32,6 +34,9 @@ async fn main() -> anyhow::Result<()> {
     }
     let app = app
         .layer(axum::Extension(changes.clone()))
+        .layer(axum::Extension(targets))
+        .route("/livez", get(|| async { StatusCode::OK }))
+        .route("/readyz", get(health))
         .route("/healthz", get(health))
         .with_state(pool.clone())
         .merge(auth.routes());
@@ -49,9 +54,10 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn health(State(pool): State<SqlitePool>) -> StatusCode {
-    match sqlx::query("SELECT 1").execute(&pool).await {
-        Ok(_) => StatusCode::OK,
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE,
+    let ready = sqlx::query("SELECT revision FROM console_settings WHERE id=1").fetch_one(&pool);
+    match tokio::time::timeout(std::time::Duration::from_secs(2), ready).await {
+        Ok(Ok(_)) => StatusCode::OK,
+        _ => StatusCode::SERVICE_UNAVAILABLE,
     }
 }
 

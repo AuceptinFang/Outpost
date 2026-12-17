@@ -31,5 +31,7 @@ jobs:
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --locked --workspace --all-features
       - run: cargo +stable test --locked --workspace --all-features
+      - name: Verify health checks, gateway audit and signed delivery with local receivers
+        run: python3 tests/audit.py
       - run: node web/tests/console.mjs
       - run: TEST_DEVICES=1 node tests/oidc.mjs

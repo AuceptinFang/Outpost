@@ -8,6 +8,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+outpost-audit.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 boringtun = "0.7.1"

@@ -227,6 +227,24 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
         vec![RouterAction::SendTun(upper_pkt)]
     );
 
+    let (rows, dropped) = gateway.audit.take();
+    assert_eq!(dropped, 0);
+    let count = |ip: Ipv4Addr, action| {
+        rows.iter()
+            .filter(|r| {
+                r.bucket.user_id == 1
+                    && r.bucket.destination == IpAddr::V4(ip)
+                    && r.bucket.action == action
+            })
+            .map(|r| r.packets)
+            .sum::<u64>()
+    };
+    use outpost_protocol::Action::{Allow, Deny};
+    assert_eq!(count(allowed_narrow, Allow), 2);
+    assert_eq!(count(allowed_narrow, Deny), 3); // spoof, expired outbound and return
+    assert_eq!(count(unreported, Deny), 1);
+    assert_eq!(count(allowed_upper, Allow), 1);
+
     // 8. Revoking the device immediately evicts the WireGuard peer on policy sync.
     sqlx::query("UPDATE devices SET revoked_at = ? WHERE id = 1")
         .bind(after_narrow)

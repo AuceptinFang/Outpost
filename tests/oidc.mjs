@@ -207,6 +207,9 @@ try {
     await login("other", err);
   let alice = await login("alice");
   const admin = await login("admin");
+  assert.equal((await request("/api/v1/audit")).status, 401);
+  assert.equal((await request("/api/v1/audit", alice)).status, 403);
+  assert.equal((await request("/api/v1/audit", admin)).status, 200);
   const user = await snapshot(alice);
   assert.equal(user.viewer.admin, false);
   assert.equal(user.users.length, 1);

@@ -27,6 +27,7 @@ struct Report {
 /// Consistent read-only snapshot of active devices and their users' reports.
 #[derive(Clone, Debug, Default)]
 pub struct PolicySnapshot {
+    pub audit_window: Option<std::num::NonZeroU32>,
     devices: HashMap<i64, ActiveDevice>,
     reports: HashMap<i64, Vec<Report>>,
 }
@@ -101,6 +102,11 @@ impl PolicySnapshot {
         .fetch_all(&mut *tx)
         .await?;
 
+        let minutes: u32 =
+            sqlx::query_scalar("SELECT audit_minutes FROM console_settings WHERE id=1")
+                .fetch_one(&mut *tx)
+                .await?;
+        let audit_window = std::num::NonZeroU32::new(minutes * 60);
         tx.commit().await?;
 
         let mut reports: HashMap<i64, Vec<Report>> = HashMap::new();
@@ -123,7 +129,11 @@ impl PolicySnapshot {
             }
         }
 
-        Ok(Self { devices, reports })
+        Ok(Self {
+            devices,
+            reports,
+            audit_window,
+        })
     }
 
     pub fn devices(&self) -> impl Iterator<Item = &ActiveDevice> {

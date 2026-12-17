@@ -9,6 +9,7 @@ use boringtun::{
     noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
 };
+use outpost_audit::{Action, Bucket, Counters, DEFAULT_WINDOW};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -49,6 +50,7 @@ pub struct GatewayEngine {
     next_index: u32,
     policy: PolicySnapshot,
     stats: GatewayStats,
+    pub audit: Counters,
 }
 
 impl GatewayEngine {
@@ -65,6 +67,7 @@ impl GatewayEngine {
             next_index: 1,
             policy: PolicySnapshot::default(),
             stats: GatewayStats::default(),
+            audit: Counters::default(),
         }
     }
 
@@ -189,18 +192,34 @@ impl GatewayEngine {
                 TunnResult::WriteToTunnelV4(packet, _) => {
                     peer.endpoint = Some(src);
                     match parse_ipv4_addrs(packet) {
-                        Some((pkt_src, pkt_dst)) if pkt_src == peer.device.tunnel_ip => {
-                            if matches!(
-                                self.policy.decide(
+                        Some((pkt_src, pkt_dst)) => {
+                            let spoofed = pkt_src != peer.device.tunnel_ip;
+                            let allowed = !spoofed
+                                && matches!(
+                                    self.policy.decide(
+                                        peer.device.user_id,
+                                        peer.device.device_id,
+                                        IpAddr::V4(pkt_dst),
+                                        now,
+                                    ),
+                                    Decision::Allow { .. }
+                                );
+                            let action = if allowed { Action::Allow } else { Action::Deny };
+                            self.audit.record(
+                                Bucket::new(
+                                    now as u64,
+                                    self.policy.audit_window.unwrap_or(DEFAULT_WINDOW),
                                     peer.device.user_id,
-                                    peer.device.device_id,
-                                    IpAddr::V4(pkt_dst),
-                                    now,
+                                    pkt_dst.into(),
+                                    action,
                                 ),
-                                Decision::Allow { .. }
-                            ) {
+                                packet.len(),
+                            );
+                            if allowed {
                                 self.stats.rx_packets += 1;
                                 actions.push(RouterAction::SendTun(packet.to_vec()));
+                            } else if spoofed {
+                                self.stats.dropped_spoof += 1;
                             } else {
                                 self.stats.dropped_policy += 1;
                             }
@@ -229,7 +248,7 @@ impl GatewayEngine {
         let endpoint = peer.endpoint?;
 
         // Re-check policy on the return path so revocation/expiration drops both directions.
-        if !matches!(
+        let allowed = matches!(
             self.policy.decide(
                 peer.device.user_id,
                 peer.device.device_id,
@@ -237,7 +256,20 @@ impl GatewayEngine {
                 now,
             ),
             Decision::Allow { .. }
-        ) {
+        );
+        // The remote IP remains the destination dimension even on the return path.
+        let action = if allowed { Action::Allow } else { Action::Deny };
+        self.audit.record(
+            Bucket::new(
+                now as u64,
+                self.policy.audit_window.unwrap_or(DEFAULT_WINDOW),
+                peer.device.user_id,
+                pkt_src.into(),
+                action,
+            ),
+            packet.len(),
+        );
+        if !allowed {
             self.stats.dropped_policy += 1;
             return None;
         }
