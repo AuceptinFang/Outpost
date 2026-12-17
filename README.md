@@ -72,4 +72,4 @@ curl -fsSL https://控制台地址/install-exit.sh | sudo sh
 
 ### 发布
 
-发布者更新 Cargo 工作区版本和锁文件后，在 GitHub Actions 的 **Publish clients** 选择默认分支，输入对应的新版本号（如 `v0.1.1`）。工作流在测试和各平台构建通过后，发布五个平台的客户端、两个 Linux 出口服务包、安装脚本与 `SHA256SUMS`。已发布版本不会覆盖。发布后，新安装直接取这个版本；已安装的客户端运行 `sudo outpost-client update`（Windows 在管理员终端运行 `outpost-client update`）升级，出口服务重新运行安装命令升级。
+发布跟 `main` 绑定：把 Cargo 工作区版本（如 `0.1.1`）和锁文件的改动合进 `main`，**Publish clients** 工作流会在测试和各平台构建通过后，以 `v0.1.1` 发布五个平台的客户端、两个 Linux 出口服务包、安装脚本与 `SHA256SUMS`。已发布的版本不会重发，也可以在 GitHub Actions 里手动运行这个工作流补发当前版本。发布后，新安装直接取这个版本；已安装的客户端运行 `sudo outpost-client update`（Windows 在管理员终端运行 `outpost-client update`）升级，出口服务重新运行安装命令升级。

@@ -1,27 +1,54 @@
 name: Publish clients
+# Bound to main: raising workspace.package.version in Cargo.toml on main
+# publishes that version once every check passes. A manual run publishes the
+# same version if it has not been released yet.
 on:
+  push:
+    branches: [main]
+    paths: ["Cargo.toml"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Release tag matching Cargo.toml, e.g. v0.1.1"
-        type: string
-        required: true
 
 permissions:
   contents: read
 
 concurrency:
-  group: publish-${{ inputs.tag }}
+  group: publish
   cancel-in-progress: false
 
 jobs:
+  version:
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" --silent 2>/dev/null; then
+            echo "new=false" >> "$GITHUB_OUTPUT"
+            echo "$tag is already released; nothing to publish."
+          else
+            echo "new=true" >> "$GITHUB_OUTPUT"
+          fi
   clients:
+    needs: version
+    if: needs.version.outputs.new == 'true'
     uses: ./.github/workflows/clients.yml
   checks:
+    needs: version
+    if: needs.version.outputs.new == 'true'
     uses: ./.github/workflows/checks.yml
   publish:
-    needs: [clients, checks]
-    if: github.ref_name == github.event.repository.default_branch
+    needs: [version, clients, checks]
+    if: needs.version.outputs.new == 'true'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -35,14 +62,14 @@ jobs:
           pattern: outpost-*
       - name: Verify and assemble release
         env:
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           python3 scripts/prepare-release.py "$TAG" packages release
           (cd release && sha256sum -c SHA256SUMS)
       - name: Publish after all checks pass
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ inputs.tag }}
+          TAG: ${{ needs.version.outputs.tag }}
         run: |
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$TAG" --silent 2>/dev/null; then
             echo "Tag already exists. Choose a new version."
