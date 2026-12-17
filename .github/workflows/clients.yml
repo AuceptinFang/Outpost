@@ -17,6 +17,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same branch supersedes the run in progress. The suffix keeps
+# the release workflow's two calls of clients and checks from cancelling each other.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-clients
+  cancel-in-progress: true
+
 jobs:
   build:
     strategy:
