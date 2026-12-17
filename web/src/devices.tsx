@@ -174,7 +174,7 @@ export function Devices({ data }: { data: Snapshot }) {
                 ? [{ label: "所属账号", className: "hide-sm" }]
                 : []),
               { label: "同步状态" },
-              { label: "最近同步", className: "hide-sm" },
+              { label: "最近联系", className: "hide-sm" },
               { label: "操作" },
             ]}
             empty="暂无已绑定设备"

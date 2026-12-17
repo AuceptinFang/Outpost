@@ -54,6 +54,8 @@ pub struct TunnelStatus {
 #[derive(Serialize, Deserialize)]
 pub struct Status {
     pub system_service: bool,
+    #[serde(default)]
+    pub policy_watch: bool,
     pub state: String,
     pub server: Option<String>,
     pub name: Option<String>,

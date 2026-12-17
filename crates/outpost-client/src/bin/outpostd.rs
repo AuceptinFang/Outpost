@@ -8,14 +8,17 @@ use outpost_client::{
     service::{Operator, Service, origin},
     tunnel::TunnelManager,
 };
-use outpost_protocol::device::{DeviceConfig, Pairing, Registration, Scope};
+use outpost_protocol::device::{
+    DeviceConfig, POLICY_VERSION, Pairing, Registration, Scope, WATCH_SECONDS,
+};
 use rand_core::OsRng;
-use reqwest::{Client, Response, StatusCode};
+use reqwest::{Client, Response, StatusCode, header::HeaderValue};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env, fs,
     io::ErrorKind,
     path::PathBuf,
+    pin::Pin,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::time::Instant;
@@ -55,12 +58,62 @@ impl Device {
     fn public_key(&self) -> String {
         STANDARD.encode(PublicKey::from(&StaticSecret::from(self.secret)).as_bytes())
     }
-    async fn request(&self, http: &Client, action: &str) -> Result<Response> {
-        Ok(http
-            .post(format!("{}/api/v1/client/{action}", self.server))
+    fn post(&self, http: &Client, action: &str) -> reqwest::RequestBuilder {
+        http.post(format!("{}/api/v1/client/{action}", self.server))
             .bearer_auth(&self.token)
-            .send()
-            .await?)
+    }
+    async fn request(&self, http: &Client, action: &str) -> Result<Response> {
+        Ok(self.post(http, action).send().await?)
+    }
+}
+
+// The daemon waits for exactly one trigger. IPC commands must not restart
+// the in-flight long poll, and a watched device has no periodic sync timer.
+enum NextSync {
+    At(Instant),
+    Watch(Pin<Box<dyn Future<Output = WatchResult> + Send>>),
+}
+
+enum WatchResult {
+    Sync,
+    Unchanged(HeaderValue),
+    Disconnected,
+}
+
+impl NextSync {
+    fn after(seconds: u64) -> Self {
+        Self::At(Instant::now() + Duration::from_secs(seconds))
+    }
+
+    fn watch(device: &Device, http: &Client, version: HeaderValue) -> Self {
+        let request = device
+            .post(http, "watch")
+            .header(POLICY_VERSION, &version)
+            .timeout(Duration::from_secs(WATCH_SECONDS + 8));
+        let wait = async move {
+            for delay in [1, 2, 4, 8] {
+                let next = request.try_clone().expect("watch has no request body");
+                match next.send().await.map(|response| response.status()) {
+                    Ok(StatusCode::OK | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) => {
+                        return WatchResult::Sync;
+                    }
+                    Ok(StatusCode::NO_CONTENT) => return WatchResult::Unchanged(version),
+                    _ => tokio::time::sleep(Duration::from_secs(delay)).await,
+                }
+            }
+            WatchResult::Disconnected
+        };
+        Self::Watch(Box::pin(wait))
+    }
+
+    async fn wait(&mut self) -> WatchResult {
+        match self {
+            Self::At(due) => {
+                tokio::time::sleep_until(*due).await;
+                WatchResult::Sync
+            }
+            Self::Watch(wait) => wait.as_mut().await,
+        }
     }
 }
 
@@ -70,9 +123,9 @@ struct Daemon {
     http: Client,
     device: Option<Device>,
     config: Option<DeviceConfig>,
+    next: NextSync,
     tunnel: TunnelManager,
     last_sync: Option<i64>,
-    due: Instant,
     error: Option<String>,
     revoked: bool,
 }
@@ -102,19 +155,15 @@ impl Daemon {
             http,
             device,
             config: None,
+            next: NextSync::after(0),
             tunnel,
             last_sync: None,
-            due: Instant::now(),
             error: None,
             revoked: false,
         })
     }
     async fn reconcile_tunnel(&mut self) {
-        let secret = self
-            .device
-            .as_ref()
-            .filter(|d| !d.paused)
-            .map(|d| d.secret);
+        let secret = self.device.as_ref().filter(|d| !d.paused).map(|d| d.secret);
         self.tunnel.apply(self.config.as_ref(), secret).await;
     }
     async fn register(
@@ -183,12 +232,13 @@ impl Daemon {
         device.pairing = Some((p.code, p.expires_at));
         save(&self.dir, STATE, &device)?;
         self.device = Some(device);
-        self.due = Instant::now() + Duration::from_secs(2);
+        self.next = NextSync::after(2);
         self.revoked = false;
         self.error = None;
         Ok(())
     }
     async fn clear(&mut self, revoked: bool) -> Result<()> {
+        self.next = NextSync::after(0);
         self.config = None;
         self.error = None;
         self.last_sync = None;
@@ -207,11 +257,12 @@ impl Daemon {
         match response.status() {
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return self.clear(true).await,
             StatusCode::ACCEPTED if device.pairing.is_some() => {
-                self.due = Instant::now() + Duration::from_secs(2);
+                self.next = NextSync::after(2);
                 self.error = None;
                 self.tunnel.stop().await;
             }
             StatusCode::OK => {
+                let version = response.headers().get(POLICY_VERSION).cloned();
                 let mut cfg: DeviceConfig = decode(response, 2 * 1024 * 1024).await?;
                 ensure!((5..=120).contains(&cfg.sync_seconds), "配置无效");
                 // Older servers can still send IPv6 scopes.
@@ -220,7 +271,11 @@ impl Daemon {
                     device.pairing = None;
                     save(&self.dir, STATE, device)?;
                 }
-                self.due = Instant::now() + Duration::from_secs(cfg.sync_seconds.into());
+                self.next = match version {
+                    Some(version) => NextSync::watch(device, &self.http, version),
+                    // Only pre-watch servers require periodic polling.
+                    None => NextSync::after(cfg.sync_seconds.into()),
+                };
                 self.last_sync = Some(now());
                 self.config = Some(cfg);
                 self.error = None;
@@ -230,12 +285,40 @@ impl Daemon {
         }
         Ok(())
     }
+    async fn on_trigger(&mut self, result: WatchResult) {
+        let Some(device) = self.device.as_ref() else {
+            return;
+        };
+        match result {
+            WatchResult::Sync => {
+                let _ = self.refresh().await;
+            }
+            WatchResult::Disconnected => {
+                // An invalid version makes the first successful reconnect
+                // request a snapshot, even if policy hasn't changed.
+                self.next = NextSync::watch(device, &self.http, HeaderValue::from_static("stale"));
+                self.config = None;
+                self.error = Some("策略监听中断，正在重连".into());
+                self.tunnel.stop().await;
+            }
+            WatchResult::Unchanged(version) => {
+                self.next = NextSync::watch(device, &self.http, version);
+                // Retry failed setup locally without extending scope lifetimes.
+                if self.tunnel.status().state == "error"
+                    && let Some(mut cfg) = self.config.clone()
+                {
+                    cfg.server_time += (now() - self.last_sync.unwrap_or_default()).max(0);
+                    self.tunnel.apply(Some(&cfg), Some(device.secret)).await;
+                }
+            }
+        }
+    }
     async fn refresh(&mut self) -> Result<()> {
         if let Err(e) = self.sync().await {
             self.config = None;
             self.tunnel.stop().await;
             self.error = Some("服务端不可用，5 秒后重试".into());
-            self.due = Instant::now() + Duration::from_secs(5);
+            self.next = NextSync::after(5);
             return Err(e);
         }
         Ok(())
@@ -244,6 +327,7 @@ impl Daemon {
         self.device.as_ref().is_some_and(|d| !d.paused)
     }
     async fn paused(&mut self, value: bool) -> Result<()> {
+        self.next = NextSync::after(0);
         if let Some(d) = self.device.as_mut() {
             d.paused = value;
             save(&self.dir, STATE, d)?;
@@ -336,6 +420,7 @@ impl Daemon {
         });
         Status {
             system_service: self.service.is_some(),
+            policy_watch: matches!(self.next, NextSync::Watch(_)),
             state: state.into(),
             server: d.map(|v| v.server.clone()),
             name: d.map(|v| v.name.clone()),
@@ -396,9 +481,7 @@ async fn serve(
                 }
                 break;
             }
-            _ = tokio::time::sleep_until(daemon.due), if daemon.active() => {
-                let _ = daemon.refresh().await;
-            }
+            event = daemon.next.wait(), if daemon.active() => daemon.on_trigger(event).await,
             incoming = listener.accept() => {
                 let stream = match incoming {
                     Ok(stream) => stream,

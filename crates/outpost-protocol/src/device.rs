@@ -3,6 +3,10 @@ use ipnet::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use std::net::Ipv4Addr;
 
+/// A successful sync advertises watch support with this opaque snapshot version.
+pub const POLICY_VERSION: &str = "x-outpost-policy-version";
+pub const WATCH_SECONDS: u64 = 25;
+
 // Keep the pool outside the shared address space used by Tailscale.
 pub const TUNNEL_NETWORK: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(10, 126, 0, 0), 16);
 pub const GATEWAY_TUNNEL_IP: Ipv4Addr = Ipv4Addr::from_bits(TUNNEL_NETWORK.addr().to_bits() + 1);

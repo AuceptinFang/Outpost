@@ -32,13 +32,14 @@ export async function testDevices({
     );
     return JSON.parse(result.stdout);
   };
-  async function waitFor(check) {
-    for (let i = 0; i < 50; i++) {
+  async function waitFor(check, timeout = 8000) {
+    const start = performance.now();
+    while (performance.now() - start < timeout) {
       const status = await cli("status");
-      if (check(status)) return status;
+      if (check(status) && performance.now() - start < timeout) return status;
       await delay(160);
     }
-    throw Error("daemon state did not converge");
+    throw Error(`daemon state did not converge within ${timeout} ms`);
   }
   const browser = await chromium.launch({ executablePath: process.env.CHROME });
   const page = await browser.newPage();
@@ -119,7 +120,19 @@ export async function testDevices({
     assert.equal((await cli("up")).config.device_id, device.device_id);
     assert.equal((await cli("stop")).state, "stopped");
     await delay(180);
-    assert.equal((await cli("up")).public_key, up.public_key);
+    const resumed = await cli("up");
+    assert.equal(resumed.public_key, up.public_key);
+    assert.equal(resumed.policy_watch, true);
+    // Cross a full watch renewal and five legacy polling intervals. Only
+    // last_seen_at should advance. No forced sync to keep the device online.
+    const seen = (await snapshot(alice)).devices[0].last_seen_at;
+    await delay(26500);
+    const idle = await cli("status");
+    assert.equal(idle.last_sync, resumed.last_sync);
+    assert.equal(idle.state, "synced");
+    const online = (await snapshot(alice)).devices[0];
+    assert(online.online && online.last_seen_at > seen);
+    const submittedAt = performance.now();
     const report = await request("/api/v1/applications", alice, "POST", {
       targets: "192.0.2.128/25",
       reason: "overlap",
@@ -127,11 +140,14 @@ export async function testDevices({
       accepted_version: "v1",
     });
     assert.equal(report.status, 204);
+    const added = await waitFor((s) => s.config?.scopes.length === 2, 2500);
+    const submitMs = performance.now() - submittedAt;
     assert.deepEqual(
-      (await cli("sync")).config.scopes.map((s) => s.cidr),
+      added.config.scopes.map((s) => s.cidr),
       ["192.0.2.0/25", "192.0.2.128/25"],
     );
     const latest = (await snapshot(alice)).applications[0];
+    const revokedAt = performance.now();
     assert.equal(
       (
         await request(
@@ -142,11 +158,25 @@ export async function testDevices({
       ).status,
       204,
     );
-    const updated = await waitFor((s) => s.config?.scopes.length === 1);
+    const updated = await waitFor((s) => s.config?.scopes.length === 1, 2500);
+    const revokeMs = performance.now() - revokedAt;
+    console.log(
+      `Policy push: submit ${submitMs.toFixed()} ms, revoke ${revokeMs.toFixed()} ms`,
+    );
     assert.deepEqual(
       updated.config.scopes.map((s) => s.cidr),
       ["192.0.2.0/25"],
     );
+    assert.equal(
+      (
+        await settings({
+          ...(await snapshot(admin)).settings,
+          sync_seconds: 15,
+        })
+      ).status,
+      204,
+    );
+    await waitFor((s) => s.config?.sync_seconds === 15, 2500);
     await page.reload();
     await page.getByText("在线", { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
@@ -158,7 +188,7 @@ export async function testDevices({
     await button("撤销").click();
     await button("确认撤销").click();
     await page.getByText("已撤销", { exact: true }).waitFor();
-    assert.equal((await cli("sync")).state, "revoked");
+    await waitFor((s) => s.state === "revoked", 2500);
     const pending = await cli("up", "--server", base);
     assert.notEqual(pending.public_key, up.public_key);
     assert.equal(
@@ -179,7 +209,7 @@ export async function testDevices({
       ).status,
       204,
     );
-    assert.equal((await cli("sync")).state, "revoked");
+    await waitFor((s) => s.state === "revoked", 2500);
     assert.equal(
       (
         await request("/api/v1/users/" + userId + "/status", admin, "PUT", {

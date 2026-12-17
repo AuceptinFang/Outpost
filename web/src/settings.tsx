@@ -55,7 +55,7 @@ export function Preferences({ data }: { data: Snapshot }) {
           {field("default_hours", "默认有效时长", current.max_hours)}
           {!data.viewer.local && (
             <>
-              {field("sync_seconds", "客户端同步周期", 120)}
+              {field("sync_seconds", "旧版客户端同步周期", 120)}
               <div className="flex items-center justify-between gap-4 py-4 text-sm">
                 <label htmlFor="enrollment_open" className="font-medium">
                   允许注册新设备

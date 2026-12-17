@@ -24,12 +24,14 @@ async fn main() -> anyhow::Result<()> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let auth = auth::Auth::load(pool.clone(), listener.local_addr()?.port()).await?;
+    let changes = tokio::sync::broadcast::Sender::new(128);
     let api = console::router().route("/api/v1/overview", get(overview));
     let mut app = auth.protect(api);
     if auth.oidc_enabled() {
         app = app.merge(devices::client_routes(auth.clone()));
     }
     let app = app
+        .layer(axum::Extension(changes.clone()))
         .route("/healthz", get(health))
         .with_state(pool.clone())
         .merge(auth.routes());
@@ -37,8 +39,9 @@ async fn main() -> anyhow::Result<()> {
     let app = app.fallback(web::asset);
     eprintln!("Outpost http://{}", listener.local_addr()?);
     axum::serve(listener, app)
-        .with_graceful_shutdown(async {
+        .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
+            let _ = changes.send(devices::Change::Shutdown);
         })
         .await?;
     pool.close().await;

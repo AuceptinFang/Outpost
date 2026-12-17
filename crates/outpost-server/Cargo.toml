@@ -17,7 +17,7 @@ outpost-protocol.workspace = true
 outpost-audit.workspace = true
 serde.workspace = true
 sqlx.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["sync"] }
 openidconnect = "4.0.1"
 sha2 = "0.10"
 time = "0.3"

@@ -1,5 +1,6 @@
 //! Authenticated console API. Nothing in this module grants network access.
 use crate::auth::Viewer;
+use crate::devices::{Change, Changes};
 use axum::{
     Extension, Json, Router,
     extract::{DefaultBodyLimit, Path, State},
@@ -255,6 +256,7 @@ pub(crate) async fn finish(
 }
 
 async fn update_settings(
+    Extension(changes): Extension<Changes>,
     Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Json(s): Json<Settings>,
@@ -297,7 +299,9 @@ async fn update_settings(
             .execute(&mut *tx)
             .await?;
     }
-    finish(tx, actor, "settings", s.revision + 1).await
+    let status = finish(tx, actor, "settings", s.revision + 1).await?;
+    let _ = changes.send(Change::Settings);
+    Ok(status)
 }
 
 #[derive(Deserialize)]
@@ -310,6 +314,7 @@ struct Submission {
 }
 
 async fn submit(
+    Extension(changes): Extension<Changes>,
     Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Json(body): Json<Submission>,
@@ -372,7 +377,9 @@ async fn submit(
                 .await?;
         }
     }
-    finish(tx, actor, "submitted", id).await
+    let status = finish(tx, actor, "submitted", id).await?;
+    let _ = changes.send(Change::User(actor));
+    Ok(status)
 }
 
 /// Resolve every name once. Only IPv4 answers can become report targets.
@@ -403,6 +410,7 @@ async fn resolve(names: &[String]) -> Api<Vec<(String, Vec<Range>)>> {
 }
 
 async fn revoke(
+    Extension(changes): Extension<Changes>,
     Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Path(id): Path<i64>,
@@ -414,7 +422,9 @@ async fn revoke(
     if result.rows_affected() != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale"));
     }
-    finish(tx, actor, "revoked", id).await
+    let status = finish(tx, actor, "revoked", id).await?;
+    let _ = changes.send(Change::User(actor));
+    Ok(status)
 }
 
 #[derive(Deserialize)]
@@ -424,6 +434,7 @@ struct UserStatus {
 }
 
 async fn user_status(
+    Extension(changes): Extension<Changes>,
     Extension(viewer): Extension<Viewer>,
     State(pool): State<SqlitePool>,
     Path(id): Path<i64>,
@@ -447,11 +458,13 @@ async fn user_status(
     if changed.rows_affected() != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale"));
     }
-    finish(
+    let status = finish(
         tx,
         actor,
         if body.disabled { "disabled" } else { "enabled" },
         id,
     )
-    .await
+    .await?;
+    let _ = changes.send(Change::User(id));
+    Ok(status)
 }
