@@ -2,13 +2,43 @@
 
 ## 进程与身份
 
-`outpost-client` 是 CLI，负责向本机的 `outpostd` 发命令。后者是用户级常驻进程。首次执行 `up` 会自动启动同目录的 `outpostd`。也可以由服务管理器以前台方式运行 `outpostd`。本次没有安装开机自启项。CLI 通过用户私有目录里的随机凭据连接回环端口，守护进程以文件锁保证同一目录只有一个实例。
+客户端只有两个程序。`outpost-client` 负责发命令，`outpostd` 持有设备密钥、办理配对和同步报备。执行 `status --json` 可通过 `system_service` 查看当前连接的是系统服务还是用户进程。
+
+- 安装过系统服务时，CLI 默认连接该服务。服务停止或权限不足时，CLI 直接报错，不启动第二个进程。
+- 未安装时，`up` 可以按原有方式启动同目录的用户级 `outpostd`。显式指定 `OUTPOST_CLIENT_DIR` 也会选择独立的用户进程，适合开发和本机测试。该目录必须使用绝对路径。系统服务始终使用自己的数据目录。
+- 两种模式分别保存设备身份。升级旧版本前先用旧版 CLI 执行 `stop`。新版本使用本机套接字或命名管道，不再读取旧的回环端口和 `control.json`。从用户进程转为系统服务时，需在控制台重新确认设备。
 
 Server 提供浏览器登录、设备管理和配置。只有启用 [OIDC](OIDC.md) 后才开放设备 API。浏览器会话、设备同步令牌、客户端 WireGuard 密钥彼此独立。Server 的 OIDC client secret 不分发给设备。配对时守护进程本机生成 X25519 密钥对，只上传公钥、设备名和系统类型。用户在 Server 网页输入配对码，核对公钥并确认账号归属。Server 只保存配对码和设备令牌的 SHA-256 摘要。配对码 5 分钟内有效，仅能完成一次绑定。配对不能代替 WireGuard 握手。
 
-客户端私钥和同步令牌保存在用户本机数据目录的 `device.json`，使用临时文件原子替换。Unix 下目录为 0700，文件为 0600。Windows 使用当前用户本地数据目录的继承权限。当前未接系统密钥链，文件内容未加密。不要共享、上传或把它打包进日志。可用 `OUTPOST_CLIENT_DIR` 指定独立的绝对路径。
+客户端私钥和同步令牌保存在对应数据目录的 `device.json`，使用临时文件原子替换。Unix 下目录为 0700，文件为 0600。Windows 使用当前用户本地数据目录的继承权限。当前未接系统密钥链，文件内容未加密。不要共享、上传或把它打包进日志。
 
-## 本机验收
+## 系统服务
+
+服务注册使用 [service-manager](https://docs.rs/service-manager/)，Windows 通过 [windows-service](https://docs.rs/windows-service/) 处理服务控制事件。两个程序通过 [interprocess](https://docs.rs/interprocess/) 通信。
+
+| 平台 | 系统服务 | 本机访问控制 |
+| --- | --- | --- |
+| Linux | systemd 的 `outpostd.service`，使用动态服务账号，能力限制为 `CAP_NET_ADMIN` | `/run/outpostd/control.sock`，按连接方的 UID 检查 |
+| macOS | launchd 的 `org.outpost.outpostd`，系统级 LaunchDaemon | `/var/run/outpostd/control.sock`，按连接方的 UID 检查 |
+| Windows | Windows 服务 `outpostd`，由系统服务管理器启动 | 本机命名管道 `\\.\pipe\outpostd`，按 SID 设置访问控制，CLI 核对服务进程 ID |
+
+管理员先将两个程序放入同一受保护目录。Unix 上，`outpostd` 和各级父目录应由 root 持有，组和其他用户不可写。Windows 上使用 Program Files 下的安装目录，并将官方 `wintun.dll` 放在 `outpostd.exe` 同目录。注册命令无需参数，直接使用已安装的程序路径，不复制开发目录中的文件；Unix 下通过 `sudo` 安装时会自动授权当前调用用户（`SUDO_UID`），Windows 下允许交互登录用户与管理员操作。
+
+```sh
+sudo /usr/local/bin/outpost-client install
+```
+
+注册完成后，普通用户首次执行 `up` 时指定控制台地址即可配对并保存，后续 `up` 无需重复填写；需要更换控制台时先执行 `logout`。
+
+```sh
+outpost-client up --server https://console.example --name my-laptop
+outpost-client status --json
+outpost-client down
+```
+
+系统服务的设备状态保存在 Linux 的 `/var/lib/outpostd/client`、macOS 的 `/var/db/outpostd` 或 Windows 服务账号的本地应用数据目录。卸载时由管理员执行 `outpost-client uninstall`，设备身份保留。更换本机操作员之前请先执行 `logout`，避免新账号继承原设备凭据。
+
+## 用户进程本机验收
 
 在仓库根目录执行，先按 [OIDC](OIDC.md) 启动 Server。客户端不需要 sudo。
 
@@ -21,21 +51,21 @@ target/debug/outpost-client up --server http://127.0.0.1:8700 --name my-laptop
 
 | 命令 | 行为 |
 | --- | --- |
-| `up` | 恢复当前身份并开始同步。初次登录需指定 Server |
+| `up` | 恢复当前身份并开始同步。初次登录需指定 Server，后续自动沿用已保存地址 |
 | `status` | 显示设备状态、配对信息或上次获取的配置 |
 | `sync` | 立即同步一次 |
 | `down` | 暂停同步并向 Server 通知离线，保留设备身份 |
 | `logout` | 撤销当前设备或待处理配对，Server 确认后删除本机身份 |
-| `stop` | 退出守护进程，保留身份及暂停状态 |
+| `stop` | 仅用于退出用户进程，保留身份及暂停状态 |
 
-命令都支持 `--json`。浏览器退出只影响网页会话。管理端撤销设备、禁用账号均会立即废止对应设备的同步凭据，客户端下一次同步会清除失效身份。恢复账号后需要重新配对。
+以上设备命令都支持 `--json`。浏览器退出只影响网页会话。管理端撤销设备、禁用账号均会立即废止对应设备的同步凭据，客户端下一次同步会清除失效身份。恢复账号后需要重新配对。
 
 ## Server 网页配置
 
 - 「设置」可调整同步周期（默认 15 秒，范围 5 至 120 秒）、允许注册新设备、网关地址和网关公钥。关闭注册会同时取消待确认配对。地址和公钥须同时填写或留空。管理员名单仍由 Server 环境变量配置。
 - 「设备」按最后成功同步计算在线状态。两个同步周期加 5 秒未收到同步时视为离线。管理端可看全部设备，普通用户只看到本人的设备。
-- 已批准的设备会收到登记的网关公开信息，以及本人的有效报备范围与到期时间。重叠部分按最新提交覆盖，撤销或过期不恢复旧授权。同步失败时丢弃内存中的配置并重试。
-- 当前只验证控制面。设备在线不表示 WireGuard 已握手，客户端未安装路由或向网关转发流量。网关仍需独立验证设备身份并执行访问控制。现有 Gateway 检查范围见 [Gateway](Gateway.md)。
+- 已批准的设备会收到登记的网关公开信息、本设备的隧道地址（`100.126.0.0/16`）以及本人的有效报备范围与到期时间。重叠部分按最新提交覆盖，撤销或过期不恢复旧授权。同步失败时丢弃内存中的配置并重试。
+- 系统服务模式（`sudo outpost-client install`）下，`outpostd` 在收到网关配置与有效报备后会自动建立 TUN 网卡与 WireGuard 隧道，按报备 CIDR 动态增删系统路由（自动排除网关自身公网 IP 防止回环），并在 `down`、`logout`、报备到期或服务退出时自动回收路由与网卡。用户进程模式仅同步配置，不修改系统路由。网关侧服务部署见 [Gateway](Gateway.md)。
 
 ## 回归测试
 
