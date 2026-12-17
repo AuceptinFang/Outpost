@@ -29,3 +29,10 @@ BEGIN
     DELETE FROM console_sessions WHERE user_id = NEW.id;
     DELETE FROM agent_tokens WHERE user_id = NEW.id;
 END;
+
+CREATE TRIGGER revoke_disabled_devices AFTER UPDATE OF disabled_at ON users
+WHEN NEW.disabled_at IS NOT NULL
+BEGIN
+    UPDATE devices SET revoked_at=max(registered_at,unixepoch()), token_digest=NULL, online_until=NULL
+    WHERE user_id=NEW.id AND revoked_at IS NULL;
+END;

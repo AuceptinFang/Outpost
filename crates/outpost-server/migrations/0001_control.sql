@@ -4,6 +4,9 @@ CREATE TABLE users (
     issuer TEXT NOT NULL,
     subject TEXT NOT NULL,
     disabled_at INTEGER,
+    -- Paired with console_settings.revision in the device sync snapshot. Counts
+    -- changes even when several submissions and revocations share a timestamp.
+    policy_revision INTEGER NOT NULL DEFAULT 0,
     UNIQUE (issuer, subject)
 ) STRICT;
 
@@ -12,9 +15,25 @@ CREATE TABLE devices (
     user_id INTEGER NOT NULL REFERENCES users(id),
     public_key BLOB NOT NULL UNIQUE CHECK(length(public_key) = 32),
     registered_at INTEGER NOT NULL,
-    revoked_at INTEGER CHECK(revoked_at >= registered_at)
+    revoked_at INTEGER CHECK(revoked_at >= registered_at),
+    name TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    last_seen_at INTEGER,
+    online_until INTEGER,
+    token_digest BLOB CHECK(length(token_digest) = 32)
 ) STRICT;
 CREATE INDEX devices_by_user ON devices(user_id);
+CREATE UNIQUE INDEX device_tokens ON devices(token_digest) WHERE token_digest IS NOT NULL;
+
+CREATE TABLE device_pairings (
+    code_digest BLOB PRIMARY KEY CHECK(length(code_digest)=32),
+    token_digest BLOB NOT NULL UNIQUE CHECK(length(token_digest)=32),
+    public_key BLOB NOT NULL UNIQUE CHECK(length(public_key)=32),
+    name TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    expires_at INTEGER NOT NULL
+) STRICT, WITHOUT ROWID;
+CREATE INDEX pairing_expiry ON device_pairings(expires_at);
 
 CREATE TABLE applications (
     id INTEGER PRIMARY KEY,
@@ -28,6 +47,17 @@ CREATE TABLE applications (
 ) STRICT;
 CREATE INDEX applications_by_user ON applications(user_id, submitted_at DESC, id DESC);
 CREATE INDEX applications_by_expiry ON applications(expires_at) WHERE invalidated_at IS NULL;
+
+CREATE TRIGGER policy_submitted AFTER INSERT ON applications
+BEGIN
+    UPDATE users SET policy_revision=policy_revision+1 WHERE id=NEW.user_id;
+END;
+
+CREATE TRIGGER policy_revoked AFTER UPDATE OF invalidated_at ON applications
+WHEN NEW.invalidated_at IS NOT OLD.invalidated_at
+BEGIN
+    UPDATE users SET policy_revision=policy_revision+1 WHERE id=NEW.user_id;
+END;
 
 -- Keep the original submissions even when their target ranges overlap.
 -- Both families share one 16-byte encoding: IPv6 as is, IPv4 as ::ffff:a.b.c.d,
