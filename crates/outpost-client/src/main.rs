@@ -19,7 +19,10 @@ fn main() -> ExitCode {
             }
         }
         [cmd, targets] if cmd == "check" => match outpost_protocol::parse_targets(targets) {
-            Ok(parsed) => println!("CIDR 格式有效，共 {} 项。未提交报备。", parsed.len()),
+            Ok(parsed) => println!(
+                "格式有效，共 {} 项。域名在提交时解析，未提交报备。",
+                parsed.len()
+            ),
             Err(message) => {
                 eprintln!("{message}");
                 return ExitCode::FAILURE;

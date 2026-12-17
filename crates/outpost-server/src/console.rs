@@ -7,13 +7,16 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post, put},
 };
-use outpost_protocol::parse_targets;
+use outpost_protocol::{HostError, Range, Target, parse_targets, resolved};
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, Sqlite, SqliteConnection, SqlitePool, Transaction};
-use std::net::Ipv4Addr;
+use std::{collections::BTreeSet, net::IpAddr, time::Duration};
 
 const LOCAL_ISSUER: &str = "urn:outpost:local";
 const AGREEMENT: &str = "v1";
+/// Host names per report, and how long all their lookups may take together.
+const MAX_HOSTS: usize = 16;
+const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn router() -> Router<SqlitePool> {
     Router::new()
@@ -71,6 +74,14 @@ struct Application {
     agreement_version: String,
     #[sqlx(skip)]
     targets: Vec<String>,
+    #[sqlx(skip)]
+    hosts: Vec<Host>,
+}
+/// A submitted host name and the addresses it resolved to at that time.
+#[derive(Serialize)]
+struct Host {
+    name: String,
+    addresses: Vec<String>,
 }
 #[derive(Serialize, FromRow)]
 struct User {
@@ -130,14 +141,36 @@ async fn snapshot(
     .bind(scope)
     .fetch_all(&mut *tx)
     .await?;
-    let targets: Vec<(i64,u32,u8)> = sqlx::query_as(
+    let targets: Vec<(i64, Vec<u8>, u8)> = sqlx::query_as(
         "SELECT application_id,network,prefix FROM application_targets t JOIN applications a ON a.id=t.application_id WHERE ?1 IS NULL OR a.user_id=?1 ORDER BY application_id DESC,network,prefix"
     ).bind(scope).fetch_all(&mut *tx).await?;
     for (id, network, prefix) in targets {
+        let Some(range) = Range::from_bytes(&network, prefix) else {
+            continue;
+        };
         if let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) {
-            applications[index]
-                .targets
-                .push(format!("{}/{prefix}", Ipv4Addr::from(network)));
+            applications[index].targets.push(range.to_string());
+        }
+    }
+    let hosts: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+        "SELECT application_id,name,address FROM application_hosts h JOIN applications a ON a.id=h.application_id WHERE ?1 IS NULL OR a.user_id=?1 ORDER BY application_id DESC,name,address"
+    ).bind(scope).fetch_all(&mut *tx).await?;
+    for (id, name, address) in hosts {
+        let Some(range) = Range::from_bytes(&address, 128) else {
+            continue;
+        };
+        let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) else {
+            continue;
+        };
+        let list = &mut applications[index].hosts;
+        if list.last().is_none_or(|host| host.name != name) {
+            list.push(Host {
+                name,
+                addresses: vec![],
+            });
+        }
+        if let Some(host) = list.last_mut() {
+            host.addresses.push(range.net().addr().to_string());
         }
     }
     let users =
@@ -271,8 +304,21 @@ async fn submit(
     State(pool): State<SqlitePool>,
     Json(body): Json<Submission>,
 ) -> Api<StatusCode> {
-    let targets =
-        parse_targets(&body.targets).map_err(|_| Error(StatusCode::BAD_REQUEST, "invalidCidr"))?;
+    let mut blocks = BTreeSet::new();
+    let mut names = vec![];
+    for target in
+        parse_targets(&body.targets).map_err(|_| Error(StatusCode::BAD_REQUEST, "invalidCidr"))?
+    {
+        match target {
+            Target::Block(range) => {
+                blocks.insert(range);
+            }
+            Target::Host(name) => names.push(name),
+        }
+    }
+    if names.len() > MAX_HOSTS {
+        return Err(Error(StatusCode::BAD_REQUEST, "invalidCidr"));
+    }
     let reason = body.reason.trim();
     if reason.is_empty() || reason.chars().count() > 500 {
         return Err(Error(StatusCode::BAD_REQUEST, "invalidReason"));
@@ -280,6 +326,9 @@ async fn submit(
     if body.accepted_version != AGREEMENT {
         return Err(Error(StatusCode::BAD_REQUEST, "agreementRequired"));
     }
+    // Resolve before the transaction so no lookup holds the database.
+    let hosts = resolve(&names).await?;
+    blocks.extend(hosts.iter().flat_map(|(_, found)| found.iter().copied()));
     let mut tx = pool.begin().await?;
     let actor = operator(&mut tx, &viewer).await?;
     let max_hours: u32 = sqlx::query_scalar("SELECT max_hours FROM console_settings WHERE id=1")
@@ -292,15 +341,55 @@ async fn submit(
         VALUES(?,?,?,unixepoch(),unixepoch(),unixepoch()+?)")
         .bind(actor).bind(reason).bind(AGREEMENT).bind(body.hours*3600)
         .execute(&mut *tx).await?.last_insert_rowid();
-    for target in targets {
-        sqlx::query("INSERT INTO application_targets(application_id,network,prefix) VALUES(?,?,?)")
-            .bind(id)
-            .bind(u32::from(target.network()))
-            .bind(target.prefix_len())
-            .execute(&mut *tx)
-            .await?;
+    for block in blocks {
+        sqlx::query(
+            "INSERT INTO application_targets(application_id,network,last,prefix) VALUES(?,?,?,?)",
+        )
+        .bind(id)
+        .bind(block.first_bytes().as_slice())
+        .bind(block.last_bytes().as_slice())
+        .bind(block.prefix())
+        .execute(&mut *tx)
+        .await?;
+    }
+    for (name, found) in &hosts {
+        for block in found {
+            sqlx::query("INSERT INTO application_hosts(application_id,name,address) VALUES(?,?,?)")
+                .bind(id)
+                .bind(name)
+                .bind(block.first_bytes().as_slice())
+                .execute(&mut *tx)
+                .await?;
+        }
     }
     finish(tx, actor, "submitted", id).await
+}
+
+/// Resolve every name once. Only IPv4 answers can become report targets.
+async fn resolve(names: &[String]) -> Api<Vec<(String, Vec<Range>)>> {
+    let lookups = async {
+        let mut hosts = vec![];
+        for name in names {
+            let found: Vec<IpAddr> = tokio::net::lookup_host((name.as_str(), 0))
+                .await
+                .map(|addresses| addresses.map(|a| a.ip()).collect())
+                .unwrap_or_default();
+            let blocks = resolved(found).map_err(|error| {
+                Error(
+                    StatusCode::BAD_REQUEST,
+                    match error {
+                        HostError::Unresolved => "unresolvedHost",
+                        HostError::NotPublic => "privateHost",
+                    },
+                )
+            })?;
+            hosts.push((name.clone(), blocks));
+        }
+        Ok(hosts)
+    };
+    tokio::time::timeout(LOOKUP_TIMEOUT, lookups)
+        .await
+        .unwrap_or(Err(Error(StatusCode::BAD_REQUEST, "unresolvedHost")))
 }
 
 async fn revoke(

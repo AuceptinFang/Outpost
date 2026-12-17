@@ -1,24 +1,28 @@
-//! Device registration and policy sync. Does not install OS routes or change traffic.
+//! Device registration, policy sync, and system-service WireGuard tunnel.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boringtun::x25519::{PublicKey, StaticSecret};
-use outpost_client::{Channel, Command, LocalRequest, Status, directory, receive, save, send};
-use outpost_protocol::device::{DeviceConfig, Pairing, Registration};
-use rand_core::{OsRng, RngCore};
-use reqwest::{
-    StatusCode, Url,
-    blocking::{Client, Response},
+use interprocess::local_socket::tokio::{Stream, prelude::*};
+use outpost_client::{
+    Command, Status, directory, ipc, save,
+    service::{Operator, Service, origin},
+    tunnel::TunnelManager,
 };
-use serde::{Deserialize, Serialize};
+use outpost_protocol::device::{DeviceConfig, Pairing, Registration, Scope};
+use rand_core::OsRng;
+use reqwest::{Client, Response, StatusCode};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     env, fs,
-    io::{ErrorKind, Read},
-    net::{Ipv4Addr, TcpListener, TcpStream},
+    io::ErrorKind,
     path::PathBuf,
-    sync::mpsc,
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
+use tokio::time::Instant;
+
+#[cfg(windows)]
+#[path = "outpostd/windows.rs"]
+mod windows;
 
 const STATE: &str = "device.json";
 fn now() -> i64 {
@@ -27,24 +31,19 @@ fn now() -> i64 {
         .unwrap_or_default()
         .as_secs() as i64
 }
-fn origin(raw: &str) -> Result<String> {
-    let url = Url::parse(raw).context("服务地址格式不正确")?;
-    let secure = url.scheme() == "https"
-        || (url.scheme() == "http"
-            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
-    ensure!(
-        secure
-            && url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && url.username().is_empty()
-            && url.password().is_none(),
-        "请使用 HTTPS 服务地址，本机回环地址可用 HTTP"
-    );
-    Ok(url.origin().ascii_serialization())
+async fn decode<T: DeserializeOwned>(mut response: Response, max: usize) -> Result<T> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(chunk.len() <= max - body.len(), "服务端响应过大");
+        body.extend_from_slice(&chunk);
+    }
+    Ok(serde_json::from_slice(&body)?)
 }
+
 #[derive(Serialize, Deserialize)]
 struct Device {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    operator: Option<Operator>,
     server: String,
     name: String,
     secret: [u8; 32],
@@ -56,30 +55,37 @@ impl Device {
     fn public_key(&self) -> String {
         STANDARD.encode(PublicKey::from(&StaticSecret::from(self.secret)).as_bytes())
     }
-    fn request(&self, http: &Client, action: &str) -> Result<Response> {
+    async fn request(&self, http: &Client, action: &str) -> Result<Response> {
         Ok(http
             .post(format!("{}/api/v1/client/{action}", self.server))
             .bearer_auth(&self.token)
-            .send()?)
+            .send()
+            .await?)
     }
 }
 
 struct Daemon {
+    service: Option<Service>,
     dir: PathBuf,
     http: Client,
     device: Option<Device>,
     config: Option<DeviceConfig>,
+    tunnel: TunnelManager,
     last_sync: Option<i64>,
     due: Instant,
     error: Option<String>,
     revoked: bool,
 }
 impl Daemon {
-    fn open(dir: PathBuf) -> Result<Self> {
+    fn open(dir: PathBuf, service: Option<Service>) -> Result<Self> {
         let device = match fs::read(dir.join(STATE)) {
             Ok(bytes) => {
                 let d: Device = serde_json::from_slice(&bytes).context("设备文件损坏")?;
                 ensure!(d.server == origin(&d.server)?, "服务地址无效");
+                ensure!(
+                    d.operator.as_ref() == service.as_ref().and_then(|s| s.operator.as_ref()),
+                    "已保存设备属于其他操作账号，请先用原账号退出设备"
+                );
                 Some(d)
             }
             Err(e) if e.kind() == ErrorKind::NotFound => None,
@@ -89,18 +95,29 @@ impl Daemon {
             .timeout(Duration::from_secs(8))
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
+        let tunnel = TunnelManager::new(service.is_some());
         Ok(Self {
+            service,
             dir,
             http,
             device,
             config: None,
+            tunnel,
             last_sync: None,
             due: Instant::now(),
             error: None,
             revoked: false,
         })
     }
-    fn register(&mut self, server: Option<String>, name: Option<String>) -> Result<()> {
+    async fn reconcile_tunnel(&mut self) {
+        let secret = self
+            .device
+            .as_ref()
+            .filter(|d| !d.paused)
+            .map(|d| d.secret);
+        self.tunnel.apply(self.config.as_ref(), secret).await;
+    }
+    async fn register(&mut self, server: Option<String>, name: Option<String>) -> Result<()> {
         let server = origin(
             server
                 .as_deref()
@@ -114,6 +131,7 @@ impl Daemon {
             "设备名应包含 1 至 64 个字符"
         );
         let mut device = Device {
+            operator: self.service.as_ref().and_then(|s| s.operator.clone()),
             server,
             name,
             secret: StaticSecret::random_from_rng(OsRng).to_bytes(),
@@ -129,14 +147,15 @@ impl Daemon {
                 platform: env::consts::OS.into(),
                 public_key: device.public_key(),
             })
-            .send()?;
+            .send()
+            .await?;
         match response.status() {
             StatusCode::OK => (),
             StatusCode::FORBIDDEN => bail!("管理员已关闭设备注册"),
             StatusCode::NOT_FOUND => bail!("服务端未开启 OIDC 设备注册"),
             status => bail!("注册失败，HTTP {status}"),
         }
-        let p: Pairing = serde_json::from_reader(response.take(4096))?;
+        let p: Pairing = decode(response, 4096).await?;
         ensure!(
             p.code.len() == 12
                 && p.code.bytes().all(|c| c.is_ascii_hexdigit())
@@ -152,10 +171,11 @@ impl Daemon {
         self.error = None;
         Ok(())
     }
-    fn clear(&mut self, revoked: bool) -> Result<()> {
+    async fn clear(&mut self, revoked: bool) -> Result<()> {
         self.config = None;
         self.error = None;
         self.last_sync = None;
+        self.tunnel.stop().await;
         if self.device.is_some() {
             fs::remove_file(self.dir.join(STATE))?
         }
@@ -163,19 +183,22 @@ impl Daemon {
         self.revoked = revoked;
         Ok(())
     }
-    fn sync(&mut self) -> Result<()> {
+    async fn sync(&mut self) -> Result<()> {
         let device = self.device.as_mut().context("请先登录")?;
         ensure!(!device.paused, "设备已暂停，请先执行 up");
-        let response = device.request(&self.http, "sync")?;
+        let response = device.request(&self.http, "sync").await?;
         match response.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return self.clear(true),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return self.clear(true).await,
             StatusCode::ACCEPTED if device.pairing.is_some() => {
                 self.due = Instant::now() + Duration::from_secs(2);
                 self.error = None;
+                self.tunnel.stop().await;
             }
             StatusCode::OK => {
-                let cfg: DeviceConfig = serde_json::from_reader(response.take(2 * 1024 * 1024))?;
+                let mut cfg: DeviceConfig = decode(response, 2 * 1024 * 1024).await?;
                 ensure!((5..=120).contains(&cfg.sync_seconds), "配置无效");
+                // Older servers can still send IPv6 scopes.
+                cfg.scopes.retain(Scope::is_ipv4);
                 if device.pairing.is_some() {
                     device.pairing = None;
                     save(&self.dir, STATE, device)?;
@@ -184,14 +207,16 @@ impl Daemon {
                 self.last_sync = Some(now());
                 self.config = Some(cfg);
                 self.error = None;
+                self.reconcile_tunnel().await;
             }
             status => bail!("同步失败，HTTP {status}"),
         }
         Ok(())
     }
-    fn refresh(&mut self) -> Result<()> {
-        if let Err(e) = self.sync() {
+    async fn refresh(&mut self) -> Result<()> {
+        if let Err(e) = self.sync().await {
             self.config = None;
+            self.tunnel.stop().await;
             self.error = Some("服务端不可用，5 秒后重试".into());
             self.due = Instant::now() + Duration::from_secs(5);
             return Err(e);
@@ -201,16 +226,17 @@ impl Daemon {
     fn active(&self) -> bool {
         self.device.as_ref().is_some_and(|d| !d.paused)
     }
-    fn paused(&mut self, value: bool) -> Result<()> {
+    async fn paused(&mut self, value: bool) -> Result<()> {
         if let Some(d) = self.device.as_mut() {
             d.paused = value;
             save(&self.dir, STATE, d)?;
         }
         self.config = None;
         self.error = None;
+        self.tunnel.stop().await;
         Ok(())
     }
-    fn command(&mut self, cmd: Command) -> Result<Status> {
+    async fn command(&mut self, cmd: Command) -> Result<Status> {
         match cmd {
             Command::Up { server, name } => {
                 if let Some(d) = &self.device {
@@ -218,42 +244,47 @@ impl Daemon {
                         ensure!(origin(&s)? == d.server, "更换服务端前请先 logout")
                     }
                     ensure!(name.is_none_or(|n| n == d.name), "更换设备名请先 logout");
-                    self.paused(false)?;
-                    self.refresh()?;
+                    self.paused(false).await?;
+                    self.refresh().await?;
                 } else {
-                    self.register(server, name)?
+                    self.register(server, name).await?
                 }
             }
             Command::Sync => {
                 ensure!(self.active(), "请先启动同步");
-                self.refresh()?;
+                self.refresh().await?;
             }
             Command::Status => (),
             Command::Down => {
-                self.paused(true)?;
+                self.paused(true).await?;
                 if let Some(d) = &self.device {
                     ensure!(
-                        d.request(&self.http, "pause")?.status() == StatusCode::NO_CONTENT,
+                        d.request(&self.http, "pause").await?.status() == StatusCode::NO_CONTENT,
                         "设备已暂停，服务端尚未确认"
                     );
                 }
             }
             Command::Logout => {
-                self.paused(true)?;
+                self.paused(true).await?;
                 if let Some(d) = &self.device {
-                    let response = d.request(&self.http, "logout")?;
+                    let response = d.request(&self.http, "logout").await?;
                     ensure!(
                         response.status() == StatusCode::NO_CONTENT,
                         "服务端未确认退出，设备已暂停，请重试 logout"
                     );
                 }
-                self.clear(false)?;
+                self.clear(false).await?;
             }
             Command::Stop => {
+                ensure!(
+                    self.service.is_none(),
+                    "系统服务由操作系统管理，请用 down 暂停设备"
+                );
+                self.tunnel.stop().await;
                 if let Some(d) = &self.device
                     && !d.paused
                 {
-                    let _ = d.request(&self.http, "pause");
+                    let _ = d.request(&self.http, "pause").await;
                 }
                 let mut status = self.status();
                 status.state = "stopped".into();
@@ -282,6 +313,7 @@ impl Daemon {
             current
         });
         Status {
+            system_service: self.service.is_some(),
             state: state.into(),
             server: d.map(|v| v.server.clone()),
             name: d.map(|v| v.name.clone()),
@@ -289,69 +321,103 @@ impl Daemon {
             pairing_code: pairing.map(|p| p.0.clone()),
             expires_at: pairing.map(|p| p.1),
             config,
+            tunnel: Some(self.tunnel.status()),
             last_sync: self.last_sync,
             error: self.error.clone(),
         }
     }
-    fn handle(&mut self, mut stream: TcpStream, auth: &str) -> Result<bool> {
-        stream.set_read_timeout(Some(Duration::from_secs(1)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(1)))?;
-        let req: LocalRequest = receive(&mut stream, 4096)?;
-        ensure!(req.auth == auth, "unauthorized");
-        let stop = matches!(req.command, Command::Stop);
-        let result = self.command(req.command).map_err(|e| e.to_string());
-        send(&mut stream, &result)?;
+    async fn handle(&mut self, mut stream: Stream) -> Result<bool> {
+        ipc::authorize(&stream, self.service.as_ref())?;
+        let command: Command = ipc::receive(&mut stream, 4096, Duration::from_secs(1)).await?;
+        let stop = matches!(command, Command::Stop) && self.service.is_none();
+        let result = self.command(command).await.map_err(|e| e.to_string());
+        ipc::send(&mut stream, &result).await?;
         Ok(stop)
     }
 }
 
-fn main() -> Result<()> {
-    let dir = directory()?;
+fn settings() -> Result<Option<Service>> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    match args.as_slice() {
+        [] => Ok(None),
+        [flag] if flag == "--service" => Ok(Some(Service::parse(None)?)),
+        [flag, operator] if flag == "--service" => Ok(Some(Service::parse(Some(operator))?)),
+        _ => bail!("用法: outpostd [--service [UID 或 SID]]"),
+    }
+}
+
+async fn serve(
+    service: Option<Service>,
+    ready: impl FnOnce() -> Result<()>,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let dir = directory(service.is_some())?;
     let lock = fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
         .open(dir.join("daemon.lock"))?;
     lock.try_lock().context("已有 outpostd 正在运行")?;
-    let mut daemon = Daemon::open(dir.clone())?;
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
-    let port = listener.local_addr()?.port();
-    // Sleep until a control request or the next scheduled sync, even when paused.
-    let (tx, rx) = mpsc::sync_channel(4);
-    thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { break };
-            if tx.send(stream).is_err() {
+    let mut daemon = Daemon::open(dir.clone(), service)?;
+    let listener = ipc::listen(&dir, daemon.service.as_ref())?;
+    ready()?;
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => {
+                daemon.tunnel.stop().await;
+                if let Some(d) = &daemon.device && !d.paused {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2), d.request(&daemon.http, "pause")
+                    ).await;
+                }
                 break;
             }
-        }
-    });
-    let mut secret = [0; 32];
-    OsRng.fill_bytes(&mut secret);
-    let channel = Channel {
-        port,
-        auth: STANDARD.encode(secret),
-    };
-    save(&dir, "control.json", &channel)?;
-    loop {
-        if daemon.active() && Instant::now() >= daemon.due {
-            let _ = daemon.refresh();
-        }
-        let stream = if daemon.active() {
-            match rx.recv_timeout(daemon.due.saturating_duration_since(Instant::now())) {
-                Ok(s) => s,
-                Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                Err(e) => return Err(e.into()),
+            _ = tokio::time::sleep_until(daemon.due), if daemon.active() => {
+                let _ = daemon.refresh().await;
             }
-        } else {
-            rx.recv()?
-        };
-        if daemon.handle(stream, &channel.auth).unwrap_or(false) {
-            break;
+            incoming = listener.accept() => {
+                let stream = match incoming {
+                    Ok(stream) => stream,
+                    Err(e) if matches!(e.kind(), ErrorKind::Interrupted | ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => continue,
+                    Err(e) => return Err(e.into()),
+                };
+                // A disconnected client or an invalid request must not stop the daemon.
+                if let Ok(true) = daemon.handle(stream).await {
+                    break;
+                }
+            }
         }
     }
-    fs::remove_file(dir.join("control.json"))?;
     Ok(())
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = terminate.recv() => (),
+                _ = tokio::signal::ctrl_c() => (),
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn main() -> Result<()> {
+    let service = settings()?;
+    #[cfg(windows)]
+    if service.is_some() {
+        return windows::dispatch();
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(serve(service, || Ok(()), shutdown()))
 }
 
 #[cfg(test)]
@@ -373,5 +439,66 @@ mod tests {
         ] {
             assert!(origin(url).is_err());
         }
+    }
+
+    #[cfg(unix)]
+    const OPERATOR: &str = "501";
+    #[cfg(windows)]
+    const OPERATOR: &str = "S-1-5-21-100-200-300-1001";
+
+    #[tokio::test]
+    async fn operator_cannot_stop_system_service() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let config = Service::parse(Some(OPERATOR))?;
+        let mut daemon = Daemon::open(state.path().to_owned(), Some(config))?;
+        let before = daemon.command(Command::Status).await?;
+        assert!(before.system_service);
+        assert!(before.server.is_none());
+        assert!(daemon.command(Command::Stop).await.is_err());
+        let missing_server = Command::Up {
+            server: None,
+            name: None,
+        };
+        assert!(
+            daemon
+                .command(missing_server)
+                .await
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--server")
+        );
+        assert_eq!(daemon.command(Command::Down).await?.state, "signed_out");
+        assert!(!state.path().join(STATE).exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_state_cannot_be_reused_by_another_operator() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let config = Service::parse(Some(OPERATOR))?;
+        let device = Device {
+            operator: config.operator.clone(),
+            server: "https://console.example".into(),
+            name: "test-device".into(),
+            secret: [1; 32],
+            token: String::new(),
+            pairing: None,
+            paused: true,
+        };
+        save(state.path(), STATE, &device)?;
+        let open = |s| Daemon::open(state.path().to_owned(), s);
+        assert!(open(None).is_err());
+        assert!(open(Some(Service::parse(None)?)).is_err());
+        let mut different = Service::parse(Some(OPERATOR))?;
+        #[cfg(windows)]
+        different.operator.as_mut().unwrap().push('2');
+        #[cfg(unix)]
+        {
+            *different.operator.as_mut().unwrap() += 1;
+        }
+        assert!(open(Some(different)).is_err());
+        assert_eq!(open(Some(config))?.status().state, "paused");
+        Ok(())
     }
 }

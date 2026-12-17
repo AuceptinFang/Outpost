@@ -1,6 +1,8 @@
-//! Read-only, point-in-time policy diagnostics for the local control database.
-//! The caller supplies trusted identity IDs. This check does not authenticate a peer.
-use outpost_protocol::parse_targets;
+//! Policy diagnostics and WireGuard data-plane policy router.
+pub mod policy;
+pub mod router;
+
+use outpost_protocol::{Range, is_public};
 use serde::Serialize;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{net::IpAddr, path::Path};
@@ -46,10 +48,12 @@ pub async fn check(
     let invalid = Decision::Deny {
         reason: Denial::InvalidDestination,
     };
-    let IpAddr::V4(ip) = destination else {
+    // Reject IPv6 before the storage encoding folds mapped addresses into IPv4.
+    if destination.is_ipv6() {
         return Ok(invalid);
-    };
-    if parse_targets(&format!("{ip}/32")).is_err() {
+    }
+    let destination = Range::host(destination);
+    if !is_public(&destination) {
         return Ok(invalid);
     }
 
@@ -70,9 +74,7 @@ pub async fn check(
              WHERE r.user_id = u.id AND r.submitted_at <= unixepoch()
                AND EXISTS (
                    SELECT 1 FROM application_targets t
-                   WHERE t.application_id = r.id
-                     AND t.prefix BETWEEN 24 AND 32
-                     AND ?3 >= t.network AND ?3 < t.network + (1 << (32 - t.prefix))
+                   WHERE t.application_id = r.id AND ?3 BETWEEN t.network AND t.last
                )
              ORDER BY r.submitted_at DESC, r.id DESC LIMIT 1
          )
@@ -82,7 +84,7 @@ pub async fn check(
     )
     .bind(user_id)
     .bind(device_id)
-    .bind(i64::from(u32::from(ip)))
+    .bind(destination.first_bytes().as_slice())
     .fetch_optional(&mut db)
     .await?;
     db.close().await?;

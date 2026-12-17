@@ -30,10 +30,22 @@ CREATE INDEX applications_by_user ON applications(user_id, submitted_at DESC, id
 CREATE INDEX applications_by_expiry ON applications(expires_at) WHERE invalidated_at IS NULL;
 
 -- Keep the original submissions even when their target ranges overlap.
+-- Both families share one 16-byte encoding: IPv6 as is, IPv4 as ::ffff:a.b.c.d,
+-- with prefixes counted in that space (an IPv4 /24 is 120). `network` and `last`
+-- bound the block, so a byte-wise BETWEEN finds every block covering an address.
 CREATE TABLE application_targets (
     application_id INTEGER NOT NULL REFERENCES applications(id),
-    network INTEGER NOT NULL CHECK(network BETWEEN 0 AND 4294967295),
-    prefix INTEGER NOT NULL CHECK(prefix BETWEEN 24 AND 32),
-    CHECK(network % (1 << (32 - prefix)) = 0),
+    network BLOB NOT NULL CHECK(length(network) = 16),
+    last BLOB NOT NULL CHECK(length(last) = 16 AND last >= network),
+    prefix INTEGER NOT NULL CHECK(prefix BETWEEN 64 AND 128),
     PRIMARY KEY(application_id, network, prefix)
+) STRICT, WITHOUT ROWID;
+
+-- Addresses each submitted host name resolved to. Their single-address blocks
+-- are also in application_targets, which alone decides access.
+CREATE TABLE application_hosts (
+    application_id INTEGER NOT NULL REFERENCES applications(id),
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 253),
+    address BLOB NOT NULL CHECK(length(address) = 16),
+    PRIMARY KEY(application_id, name, address)
 ) STRICT, WITHOUT ROWID;

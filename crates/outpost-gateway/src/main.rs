@@ -1,6 +1,8 @@
-//! Read-only policy diagnostics and the separate Linux lab experiment.
+//! Policy diagnostics, resident WireGuard gateway daemon, and Linux lab mode.
 #[cfg(unix)]
 mod lab;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod serve;
 
 use outpost_gateway::{Decision, check};
 use std::{error::Error, path::Path, process::ExitCode};
@@ -26,6 +28,26 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         });
     }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if args.first().is_some_and(|arg| arg == "serve") {
+        return match serve::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("outpost-gateway serve: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if args.first().is_some_and(|arg| arg == "keygen") {
+        return match serve::keygen(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("outpost-gateway keygen: {error:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if args == ["--version"] {
         println!("outpost-gateway {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
@@ -40,6 +62,6 @@ fn main() -> ExitCode {
             }
         };
     }
-    eprintln!("This experiment requires Linux.");
+    eprintln!("usage: outpost-gateway serve|keygen|check|--version");
     ExitCode::FAILURE
 }

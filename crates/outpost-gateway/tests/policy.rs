@@ -1,4 +1,5 @@
 use outpost_gateway::{Decision, Denial, check};
+use outpost_protocol::Range;
 use sqlx::{
     Connection, SqliteConnection,
     sqlite::{SqliteConnectOptions, SqliteJournalMode},
@@ -20,6 +21,7 @@ async fn seed(path: &Path) -> TestResult<SqliteConnection> {
         .await?;
     // Both users have the same subject at different issuers. The first user has
     // submitted a /24 plus an unrelated /32, then a shorter upper /25 at the same second.
+    // Include historical IPv6 rows to verify they grant no access.
     sqlx::raw_sql(
         "INSERT INTO users (id,issuer,subject) VALUES (1,'a','same'),(2,'b','same');
          INSERT INTO devices (id,user_id,public_key,registered_at)
@@ -28,11 +30,28 @@ async fn seed(path: &Path) -> TestResult<SqliteConnection> {
          VALUES (1,1,'test','v1',0,unixepoch()-60,unixepoch()+3600),
                 (2,1,'test','v1',0,unixepoch()-60,unixepoch()+600),
                 (3,1,'test','v1',0,unixepoch()+120,unixepoch()+300),
-                (4,2,'test','v1',0,unixepoch()-30,unixepoch()+300);
-         INSERT INTO application_targets (application_id,network,prefix)
-         VALUES (1,0xc0000200,24),(1,0xcb007101,32),(2,0xc0000280,25),
-                (3,0xc0000201,32),(4,0xc6336400,24);"
+                (4,2,'test','v1',0,unixepoch()-30,unixepoch()+300);"
     ).execute(&mut db).await?;
+    for (id, cidr) in [
+        (1, "192.0.2.0/24"),
+        (1, "203.0.113.1/32"),
+        (2, "192.0.2.128/25"),
+        (3, "192.0.2.1/32"),
+        (4, "198.51.100.0/24"),
+        (1, "2001:db8:1::/64"),
+        (1, "2001:db8:2::5/128"),
+    ] {
+        let range = Range::new(cidr.parse()?);
+        sqlx::query(
+            "INSERT INTO application_targets (application_id,network,last,prefix) VALUES (?,?,?,?)",
+        )
+        .bind(id)
+        .bind(range.first_bytes().as_slice())
+        .bind(range.last_bytes().as_slice())
+        .bind(range.prefix())
+        .execute(&mut db)
+        .await?;
+    }
     Ok(db)
 }
 
@@ -70,7 +89,24 @@ async fn latest_per_address_wins_without_reactivating_previous_grants() -> TestR
     for ip in ["192.0.3.0", "203.0.113.2", "198.51.100.1"] {
         assert_eq!(decision(ip).await?, deny(Denial::NoApplication));
     }
-    for ip in ["::1", "127.0.0.1", "10.0.0.1", "224.0.0.1"] {
+    for ip in [
+        "::1",
+        "127.0.0.1",
+        "10.0.0.1",
+        "224.0.0.1",
+        "::ffff:10.0.0.1",
+        "::ffff:192.0.2.1",
+        "2001:db8:1::1",
+        "2001:db8:2::5",
+        "2001:db8:2::6",
+        "fe80::1",
+        "fd00::1",
+        "ff02::1",
+        "2002:a00:1::1",
+        "100.64.0.1",
+        "198.18.0.1",
+        "2001:2::1",
+    ] {
         assert_eq!(decision(ip).await?, deny(Denial::InvalidDestination));
     }
     sqlx::query("UPDATE applications SET expires_at=unixepoch() WHERE id=2")

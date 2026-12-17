@@ -1,12 +1,12 @@
 //! The privileged test passes one known probe through each OS boundary.
 //! Arbitrary packets from TUN cannot be sent to the VM.
 use super::{Message, Pair};
-use anyhow::{Result, ensure};
+use anyhow::Result;
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 use {
     super::packet::{BODY_SIZE, PORT},
-    anyhow::Context,
+    anyhow::{Context, ensure},
     socket2::SockRef,
     std::{
         io::ErrorKind,

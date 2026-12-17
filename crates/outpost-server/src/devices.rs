@@ -13,11 +13,13 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use openidconnect::CsrfToken;
-use outpost_protocol::device::{DeviceConfig, GatewayIdentity, Pairing, Registration, Scope};
+use outpost_protocol::{
+    Range,
+    device::{DeviceConfig, GatewayIdentity, Pairing, Registration, Scope},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
-use std::{collections::BTreeMap, net::Ipv4Addr};
 
 pub fn console_routes() -> Router<SqlitePool> {
     Router::new()
@@ -287,6 +289,7 @@ async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Respons
             public_key: d.gateway_public_key,
         }),
         device_id: d.device_id,
+        tunnel_ip: outpost_protocol::device::tunnel_ipv4(d.device_id).map(|ip| ip.to_string()),
         subject: d.subject,
         revision: d.revision,
         sync_seconds: d.sync_seconds,
@@ -296,10 +299,11 @@ async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Respons
     .into_response())
 }
 
-// Reports are at most /24. Process one /24 at a time so memory scales with
-// the number of ranges, including when many users submit overlapping reports.
+// Overlay the reports in submission order on a binary prefix tree. A later
+// report replaces every address it covers, so setting a node drops the nodes
+// below it. Ignore IPv6 targets saved before the IPv4-only policy.
 async fn scopes(conn: &mut SqliteConnection, user: i64, now: i64) -> Api<Vec<Scope>> {
-    let rows: Vec<(u32, u8, Option<i64>)> = sqlx::query_as(
+    let rows: Vec<(Vec<u8>, u8, Option<i64>)> = sqlx::query_as(
         "SELECT t.network,t.prefix,
         CASE WHEN a.invalidated_at IS NULL AND a.expires_at>?2 THEN a.expires_at END
         FROM applications a JOIN application_targets t ON a.id=t.application_id
@@ -310,36 +314,76 @@ async fn scopes(conn: &mut SqliteConnection, user: i64, now: i64) -> Api<Vec<Sco
     .bind(now)
     .fetch_all(conn)
     .await?;
-    let mut blocks = BTreeMap::new();
+    let mut root = Node::default();
     for (network, prefix, until) in rows {
-        blocks
-            .entry(network >> 8)
-            .or_insert_with(Vec::new)
-            .push((network as u8, prefix, until));
-    }
-    let mut result = vec![];
-    for (block, entries) in blocks {
-        let mut latest = [None; 256];
-        for (start, prefix, until) in entries {
-            let start = usize::from(start);
-            latest[start..start + (1usize << (32 - prefix))].fill(until);
+        if let Some(range) = Range::from_bytes(&network, prefix).filter(Range::is_v4) {
+            root.set(&range, 0, until);
         }
-        summarize(&mut result, block << 8, &latest);
     }
-    Ok(result)
+    Ok(walk(Some(&root), Range::ALL, None).into_scopes(Range::ALL))
 }
-fn summarize(out: &mut Vec<Scope>, network: u32, values: &[Option<i64>]) {
-    if values.iter().all(|v| v == &values[0]) {
-        if let Some(expires_at) = values[0] {
-            out.push(Scope {
-                cidr: format!("{}/{}", Ipv4Addr::from(network), 32 - values.len().ilog2()),
-                expires_at,
-            });
+
+#[derive(Default)]
+struct Node {
+    /// The expiry the latest report covering this whole block set: `Some(None)`
+    /// when that report is no longer valid.
+    until: Option<Option<i64>>,
+    children: [Option<Box<Node>>; 2],
+}
+
+impl Node {
+    fn set(&mut self, range: &Range, depth: u8, until: Option<i64>) {
+        if depth == range.prefix() {
+            self.until = Some(until);
+            self.children = [None, None];
+            return;
         }
-    } else {
-        let mid = values.len() / 2;
-        summarize(out, network, &values[..mid]);
-        summarize(out, network + mid as u32, &values[mid..]);
+        let bit = (range.first() >> (127 - u32::from(depth))) & 1;
+        self.children[bit as usize]
+            .get_or_insert_with(Default::default)
+            .set(range, depth + 1, until);
+    }
+}
+
+/// Either one expiry for the whole block, or the scopes it splits into.
+enum Cover {
+    Uniform(Option<i64>),
+    Split(Vec<Scope>),
+}
+
+impl Cover {
+    fn into_scopes(self, range: Range) -> Vec<Scope> {
+        match self {
+            Cover::Uniform(Some(expires_at)) => vec![Scope {
+                cidr: range.to_string(),
+                expires_at,
+            }],
+            Cover::Uniform(None) => vec![],
+            Cover::Split(scopes) => scopes,
+        }
+    }
+}
+
+/// Collect the valid blocks below a node in address order, merging two halves
+/// whose expiry is the same.
+fn walk(node: Option<&Node>, range: Range, inherited: Option<i64>) -> Cover {
+    let here = node.and_then(|n| n.until).unwrap_or(inherited);
+    let Some(node) = node.filter(|n| n.children.iter().any(Option::is_some)) else {
+        return Cover::Uniform(here);
+    };
+    let (lower, upper) = range
+        .halves()
+        .expect("a node with children is wider than one address");
+    match (
+        walk(node.children[0].as_deref(), lower, here),
+        walk(node.children[1].as_deref(), upper, here),
+    ) {
+        (Cover::Uniform(a), Cover::Uniform(b)) if a == b => Cover::Uniform(a),
+        (a, b) => {
+            let mut scopes = a.into_scopes(lower);
+            scopes.extend(b.into_scopes(upper));
+            Cover::Split(scopes)
+        }
     }
 }
 
@@ -455,9 +499,29 @@ mod tests {
         let mut conn = db.acquire().await?;
         sqlx::raw_sql("INSERT INTO users(issuer,subject) VALUES ('test','owner');
             INSERT INTO applications(user_id,reason,agreement_version,accepted_at,submitted_at,expires_at)
-            VALUES(1,'test','v1',0,0,80),(1,'test','v1',0,10,40);
-            INSERT INTO application_targets VALUES (1,0xc0000200,24),(2,0xc0000280,25);")
-            .execute(&mut *conn).await?;
+            VALUES(1,'test','v1',0,0,80),(1,'test','v1',0,10,40),
+                  (1,'test','v1',0,100,140),(1,'test','v1',0,110,120);")
+            .execute(&mut *conn)
+            .await?;
+        // Seed existing records directly, including IPv6 from the older policy.
+        for (id, cidr) in [
+            (1, "192.0.2.0/24"),
+            (2, "192.0.2.128/25"),
+            (3, "198.51.100.0/24"),
+            (3, "198.51.100.1/32"),
+            (3, "2001:db8::/64"),
+            (3, "2001:db8::1/128"),
+            (4, "198.51.100.0/25"),
+        ] {
+            let range = Range::new(cidr.parse()?);
+            sqlx::query("INSERT INTO application_targets VALUES (?,?,?,?)")
+                .bind(id)
+                .bind(range.first_bytes().as_slice())
+                .bind(range.last_bytes().as_slice())
+                .bind(range.prefix())
+                .execute(&mut *conn)
+                .await?;
+        }
         let read = |v: Api<Vec<Scope>>| v.map_err(|_| anyhow::anyhow!("scope read failed"));
         assert_eq!(read(scopes(&mut conn, 1, 9).await)?[0].cidr, "192.0.2.0/24");
         assert_eq!(read(scopes(&mut conn, 1, 10).await)?.len(), 2);
@@ -469,6 +533,26 @@ mod tests {
             }]
         );
         assert!(read(scopes(&mut conn, 1, 80).await)?.is_empty());
+        let scope = |cidr: &str, expires_at| Scope {
+            cidr: cidr.into(),
+            expires_at,
+        };
+        // A single address inside the same report merges into its subnet.
+        assert_eq!(
+            read(scopes(&mut conn, 1, 100).await)?,
+            vec![scope("198.51.100.0/24", 140)]
+        );
+        assert_eq!(
+            read(scopes(&mut conn, 1, 110).await)?,
+            vec![
+                scope("198.51.100.0/25", 120),
+                scope("198.51.100.128/25", 140)
+            ]
+        );
+        assert_eq!(
+            read(scopes(&mut conn, 1, 120).await)?,
+            vec![scope("198.51.100.128/25", 140)]
+        );
         Ok(())
     }
 }

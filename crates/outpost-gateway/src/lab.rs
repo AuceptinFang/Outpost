@@ -22,7 +22,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
     }
 }
 
-fn exec(tool: &str, args: &[&str], input: Option<&str>) -> io::Result<String> {
+pub(crate) fn exec(tool: &str, args: &[&str], input: Option<&str>) -> io::Result<String> {
     let mut child = Command::new(tool)
         .args(args)
         .stdin(if input.is_some() {
