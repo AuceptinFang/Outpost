@@ -125,7 +125,24 @@ try {
   }
   // In login mode the copied prompt carries a freshly issued token.
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.goto(origin + "/#/devices");
+  await button("Linux / macOS").click();
+  await button("复制安装命令").click();
+  assert.equal(
+    await page.evaluate(() => navigator.clipboard.readText()),
+    `curl -fsSL '${origin}/install.sh' | sh -s -- '${origin}'`,
+  );
+  await fits();
+  await button("Windows").click();
+  await button("复制安装命令").click();
+  const ps = await page.evaluate(() => navigator.clipboard.readText());
+  assert(
+    ps.includes(origin + "/install.ps1") &&
+      ps.endsWith("-Server '" + origin + "'"),
+  );
+  await fits();
   await page.goto(origin + "/#/guide");
+  await page.getByRole("heading", { name: "安装客户端" }).waitFor();
   await button("复制 AI 提示词").click();
   await page.getByText("已复制（8 小时内有效）").waitFor();
   const prompt = await page.evaluate(() => navigator.clipboard.readText());

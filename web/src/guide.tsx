@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import type { Snapshot } from "./api";
+import { InstallClient } from "./install";
 import { CopyPrompt } from "./agent";
 
 function Section({ title, children }: { title: string; children: ReactNode }) {
@@ -23,6 +24,12 @@ export function Guide({ data }: { data: Snapshot }) {
   const { viewer, settings } = data;
   return (
     <div className="grid gap-8">
+      {!viewer.local &&
+        (settings.enrollment_open ? (
+          <InstallClient />
+        ) : (
+          <p>管理员已暂停新设备注册。</p>
+        ))}
       <Section title="新增路由规则">
         <p>
           目标填公网 IPv4 网段（/24 至 /32）、IPv4
@@ -32,11 +39,16 @@ export function Guide({ data }: { data: Snapshot }) {
         </p>
       </Section>
       {!viewer.local && (
-        <Section title="绑定设备">
+        <Section title="查看连接状态">
           <p>
-            以管理员权限运行 <Code>outpost-client install</Code>，再运行{" "}
-            <Code>outpost-client up --server {window.location.origin}</Code>
-            ，然后在「设备」页输入配对码并核对公钥。
+            用 <Code>outpost-client status</Code>{" "}
+            检查系统服务和握手状态。没有有效路由规则时显示待机。保存规则后可用{" "}
+            <Code>outpost-client sync</Code> 立即同步。
+          </p>
+          <p>
+            用 <Code>outpost-client down</Code> 暂停，
+            <Code>outpost-client up</Code> 恢复。更换账号或卸载前先运行{" "}
+            <Code>outpost-client logout</Code>。
           </p>
         </Section>
       )}

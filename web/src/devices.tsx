@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { InstallClient } from "./install";
 import { useSearchParams } from "react-router";
 import { useMutation } from "@tanstack/react-query";
 import {
@@ -59,7 +60,7 @@ function Pair({
       description={
         device
           ? "核对公钥与客户端一致，只确认你本人发起的配对。"
-          : "在设备上运行下方命令，输入显示的配对码。"
+          : "已安装客户端时，在目标设备运行下方命令，再输入终端显示的配对码。"
       }
       close={close}
       busy={busy}
@@ -87,7 +88,7 @@ function Pair({
         ) : (
           <>
             <code className="bg-muted block rounded-md p-3 text-sm break-all select-all">
-              outpost-client up --server {window.location.origin}
+              outpost-client up --no-browser --server {window.location.origin}
             </code>
             <label className="field">
               配对码
@@ -151,6 +152,7 @@ export function Devices({ data }: { data: Snapshot }) {
   const showPair = adding || Boolean(urlCode && data.settings.enrollment_open);
   return (
     <>
+      {data.settings.enrollment_open && <InstallClient />}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-muted-foreground text-sm">
           {data.settings.enrollment_open ? "" : "管理员已暂停新设备注册。"}
