@@ -49,14 +49,35 @@ $Server = 'https://outpost.example.org'
 
 ### 控制台
 
-构建需要 Rust、Node.js 和 pnpm。按 [OIDC](docs/OIDC.md) 配置登录后启动 `target/release/outpost-server`，再用 HTTPS 反向代理对外提供。
+控制台就是一个程序 `outpost-server`，网页已经打包在里面。下面以 `https://outpost.example.com` 作为控制台地址。
 
-```sh
-pnpm install --frozen-lockfile
-pnpm build
-```
+1. 在服务器上编译，需要 Rust、Node.js 和 pnpm。产物是 `target/release/outpost-server`。
 
-控制台提供 `/install.sh`、`/install.ps1` 和 `/install-exit.sh`，反向代理应允许终端通过 HTTPS 获取这些静态文件。请勿把控制台地址填成身份提供方地址或 WireGuard UDP 端点。
+   ```sh
+   pnpm install --frozen-lockfile
+   pnpm build
+   ```
+
+2. 在 SSO 里为 Outpost 新建一个应用，回调地址填 `https://outpost.example.com/auth/callback`，记下签发方地址、客户端 ID 和客户端密钥。密钥存进 `/etc/outpost/oidc.secret`。
+
+3. 启动控制台：
+
+   ```sh
+   sudo env OUTPOST_OIDC_ISSUER=https://sso.example.com/application/o/outpost/ \
+     OUTPOST_OIDC_CLIENT_ID=outpost \
+     OUTPOST_OIDC_CLIENT_SECRET_FILE=/etc/outpost/oidc.secret \
+     OUTPOST_OIDC_ORIGIN=https://outpost.example.com \
+     OUTPOST_DATA_DIR=/var/lib/outpost \
+     target/release/outpost-server
+   ```
+
+   它只监听本机的 `127.0.0.1:8700`。
+
+4. 用 Nginx 或 Caddy 把 `https://outpost.example.com` 转发到 `127.0.0.1:8700`，读取超时设为 30 秒以上。
+
+5. 用浏览器打开控制台登录，点右上角的账号，复制「账号标识」。在启动命令里加上 `OUTPOST_OIDC_ADMIN_SUBJECTS=<账号标识>` 后重启，这个账号就成为管理员。多个管理员用英文逗号分隔。
+
+更多选项见 [OIDC](docs/OIDC.md)。
 
 ### 出口服务
 
