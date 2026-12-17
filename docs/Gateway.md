@@ -1,38 +1,36 @@
 # Gateway 权限检查与常驻转发服务
 
 `outpost-gateway` 包含三部分能力：
-1. `outpost-gateway serve`：常驻 WireGuard 网关守护进程，以只读方式定期加载控制台 SQLite 快照，对每个入站/回程 IPv4 数据包在内存中按设备与最新报备实时校验放行，经网关 TUN 交由宿主机内核转发与 NAT。
-2. `outpost-gateway keygen <PRIVATE_KEY_FILE>`：生成 `0600` 权限的 WireGuard 私钥文件，并在标准输出打印对应公钥（可直接填进控制台「设置 → 网关公钥」）。
+1. `outpost-gateway serve`：常驻 WireGuard 出口守护进程，以只读方式定期加载控制台 SQLite 快照，对每个入站/回程 IPv4 数据包在内存中按设备与最新报备实时校验放行，经出口 TUN 交由宿主机内核转发与 NAT。
+2. `outpost-gateway public-key`：打印出口公钥，供填进控制台「设置 → 出口公钥」。私钥不存在时先生成 `0600` 权限的 `/etc/outpost/gateway.key`。
 3. `outpost-gateway check`：供本机管理员核对控制台 SQLite 中的一次授权决策，不操作网卡或防火墙。
 
-## 启动常驻网关（Linux）
+## 安装出口服务（Linux）
 
-```sh
-# 1. 生成网关密钥，复制输出的公钥到控制台「设置」
-outpost-gateway keygen /etc/outpost/gateway.key
+在控制台所在的服务器上运行 `curl -fsSL https://控制台地址/install-exit.sh | sudo sh`。脚本安装 `/usr/local/lib/outpost/outpost-gateway` 与 `outpost-gateway.service`，写入 `/etc/sysctl.d/90-outpost-gateway.conf` 打开 IPv4 转发，生成密钥后启动服务并打印公钥。再次运行即升级，保留密钥、`/etc/outpost/gateway.env` 和 systemd drop-in。
 
-# 2. 开启宿主机 IPv4 转发
-sudo sysctl -w net.ipv4.ip_forward=1
+`serve` 不接受命令行参数，默认值都可用环境变量覆盖，systemd 服务从 `/etc/outpost/gateway.env` 读取：
 
-# 3. 启动常驻网关（--nat-out 为出口网卡名，如 eth0；停止时自动清理临时 NAT 表）
-sudo outpost-gateway serve \
-  --db /var/lib/outpost/outpost.db \
-  --key /etc/outpost/gateway.key \
-  --listen 0.0.0.0:51820 \
-  --tun outpost0 \
-  --nat-out eth0
-```
+| 变量 | 默认 |
+|---|---|
+| `OUTPOST_GATEWAY_DB` | `/var/lib/outpost/outpost.sqlite3` |
+| `OUTPOST_GATEWAY_KEY` | systemd 凭据中的 `gateway.key`，否则 `/etc/outpost/gateway.key` |
+| `OUTPOST_GATEWAY_LISTEN` | `0.0.0.0:51820` |
+| `OUTPOST_GATEWAY_TUN` | `outpost0` |
+| `OUTPOST_GATEWAY_NAT_OUT` | 默认路由的网卡 |
 
-网关隧道网段为 `10.126.0.0/16`（网关自身占 `10.126.0.1/16`，设备按 `devices.id` 确定性分配 `10.126.0.2` 起）。该网段避开了 Tailscale 使用的共享地址段。部署前应检查与现有局域网及 VPN 路由是否重叠。升级时请同步更新 Server、Gateway 与客户端，重启服务并刷新设备配置。设备地址由 ID 计算，无需迁移数据库或重新配对。
+服务启动时要求 IPv4 转发已打开，停止时自动清理它创建的 nftables NAT 表。
 
-网关逐包检查报备到期时间和源地址。账号禁用、设备撤销和手动撤销报备在下一次策略刷新时对两个方向生效。网关每秒尝试从 SQLite 读取一次快照，实际延迟还取决于查询耗时和调度。首次读取失败会阻止启动。运行中任何一次读取失败都会清空策略并断开所有设备，直到成功读取新快照后才允许仍有权限的设备重新握手。
+出口隧道网段为 `10.126.0.0/16`（出口自身占 `10.126.0.1/16`，设备按 `devices.id` 确定性分配 `10.126.0.2` 起）。该网段避开了 Tailscale 使用的共享地址段。部署前应检查与现有局域网及 VPN 路由是否重叠。升级时请同步更新 Server、Gateway 与客户端，重启服务并刷新设备配置。设备地址由 ID 计算，无需迁移数据库或重新配对。
+
+出口逐包检查报备到期时间和源地址。账号禁用、设备撤销和手动撤销报备在下一次策略刷新时对两个方向生效。出口每秒尝试从 SQLite 读取一次快照，实际延迟还取决于查询耗时和调度。首次读取失败会阻止启动。运行中任何一次读取失败都会清空策略并断开所有设备，直到成功读取新快照后才允许仍有权限的设备重新握手。
 
 ## 权限检查 CLI（`check`）
 
 在工作区根目录运行以下命令。示例假定管理员已从受信任的控制台记录中确认用户 ID 为 1、设备 ID 为 10。数据库路径和标识都必须来自可信来源。命令本身不验证设备公钥持有权，也不接受用户自行声明的身份作为登录依据。
 
 ```sh
-cargo run --locked -q -p outpost-gateway -- check ./outpost.db 1 10 192.0.2.128
+cargo run --locked -q -p outpost-gateway -- check ./outpost.sqlite3 1 10 192.0.2.128
 ```
 
 参数依次为数据库文件路径、用户 ID、设备 ID 和单个目标 IP。设备 ID 是 `devices.id`，用户 ID 是 `users.id`。报备按用户归属，同一用户已登记且未撤销的设备共享报备范围。
@@ -49,7 +47,7 @@ cargo run --locked -q -p outpost-gateway -- check ./outpost.db 1 10 192.0.2.128
 
 每次检查用同一条 SQL 语句读取身份和报备，使用 SQLite 当前 UTC 时间，不缓存结果。账号禁用、设备撤销或报备撤销提交后，下一次检查即生效。查询不依赖历史允许结果。
 
-1. 只允许报备公网 IPv4 地址及 /24 至 /32 的网段。私网、运营商级 NAT、本机、链路本地、协议保留、基准测试、组播和保留段均不可报备。文档示例段可供测试使用。网关拒绝所有 IPv6 目标，包括 IPv4 映射地址。历史 IPv6 报备保留供审计，不再下发或授权。账户须启用，设备须属于该用户、已登记且未撤销。启用 SSO 后只接受当前身份提供方签发的账户。
+1. 只允许报备公网 IPv4 地址及 /24 至 /32 的网段。私网、运营商级 NAT、本机、链路本地、协议保留、基准测试、组播和保留段均不可报备。文档示例段可供测试使用。出口拒绝所有 IPv6 目标，包括 IPv4 映射地址。历史 IPv6 报备保留供审计，不再下发或授权。账户须启用，设备须属于该用户、已登记且未撤销。启用 SSO 后只接受当前身份提供方签发的账户。
 2. 按目标地址查找所有已提交且覆盖它的报备，选择提交时间最晚的一单。同一秒内以较大的报备 ID 为准。尚未提交的记录不参与判定。
 3. 仅当选中的报备未撤销且当前时间严格早于到期时间时允许。最新报备过期或撤销后，重叠部分不会回退到之前的授权。再次提交符合条件的新报备可以重新授权。
 

@@ -1,6 +1,4 @@
-//! Policy diagnostics, resident WireGuard gateway daemon, and Linux lab mode.
-#[cfg(unix)]
-mod lab;
+//! Policy diagnostics and resident WireGuard gateway daemon.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod serve;
 
@@ -39,11 +37,11 @@ fn main() -> ExitCode {
         };
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if args.first().is_some_and(|arg| arg == "keygen") {
-        return match serve::keygen(&args[1..]) {
+    if args.first().is_some_and(|arg| arg == "public-key") {
+        return match serve::public_key(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("outpost-gateway keygen: {error:#}");
+                eprintln!("outpost-gateway public-key: {error:#}");
                 ExitCode::FAILURE
             }
         };
@@ -52,16 +50,6 @@ fn main() -> ExitCode {
         println!("outpost-gateway {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    #[cfg(unix)]
-    if cfg!(target_os = "linux") {
-        return match lab::run(&args) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("outpost-gateway: {error}");
-                ExitCode::FAILURE
-            }
-        };
-    }
-    eprintln!("usage: outpost-gateway serve|keygen|check|--version");
+    eprintln!("usage: outpost-gateway serve|public-key|check|--version");
     ExitCode::FAILURE
 }

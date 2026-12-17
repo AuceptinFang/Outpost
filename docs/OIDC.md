@@ -21,11 +21,34 @@ OUTPOST_OIDC_CLIENT_SECRET_FILE="$HOME/.config/outpost/oidc.secret" \
 | OUTPOST_OIDC_ORIGIN | 默认 `http://127.0.0.1:8700`，随 OUTPOST_PORT 调整。使用 Vite 时填浏览器访问的实际源，末尾不带斜杠 |
 | OUTPOST_OIDC_ADMIN_SUBJECTS | 逗号分隔的管理员 sub，默认为空。登录后点击顶栏账号查看身份标识，修改名单后重启服务 |
 
-服务仍只监听回环地址。采用 HTTPS 反向代理时，设置公开的 HTTPS 源，在 SSO 登记同源的 `/auth/callback`，保留 Host 并避免记录回调查询串。不要把本机管理员模式暴露到网络。未设置任何 OUTPOST_OIDC_ 变量时，未启用过 SSO 的数据库保留本机开发模式。首次成功加载 OIDC 配置后，数据库绑定 issuer 和 client ID，后续缺配置或身份源不一致会阻止启动。建议使用独立数据目录。
+服务仍只监听回环地址。采用 HTTPS 反向代理时，设置公开的 HTTPS 源，在 SSO 登记同源的 `/auth/callback`，保留 Host、将读取超时设为 30 秒以上（供客户端策略监听长轮询）并避免记录回调查询串。不要把本机管理员模式暴露到网络。未设置任何 OUTPOST_OIDC_ 变量时，未启用过 SSO 的数据库保留本机开发模式。首次成功加载 OIDC 配置后，数据库绑定 issuer 和 client ID，后续缺配置或身份源不一致会阻止启动。建议使用独立数据目录。
+
+反向代理最小参考（Caddy）：
+
+```caddyfile
+outpost.example.org {
+    reverse_proxy 127.0.0.1:8700
+}
+```
+
+Nginx 需显式保留 `Host` 并放宽读取超时，同时避免将回调查询串写入访问日志：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8700;
+    proxy_set_header Host $host;
+    proxy_read_timeout 60s;
+}
+location = /auth/callback {
+    access_log off;
+    proxy_pass http://127.0.0.1:8700;
+    proxy_set_header Host $host;
+}
+```
 
 ## 会话
 
-使用授权码、PKCE S256、state 和 nonce。登录请求绑定浏览器，5 分钟内有效且只能使用一次。服务启动时加载发现文档及 JWKS，ES256 签名密钥轮换后需要重启。身份键为 issuer 与 sub。浏览器只持有 HttpOnly、SameSite=Lax 的随机会话 Cookie，HTTPS 下带 Secure。数据库仅保存会话摘要，最长 8 小时且不超过 ID Token 的有效期。退出只结束当前 Outpost 会话。账号禁用会清除此账号的全部控制台会话，恢复后须重新登录。账号禁用同时撤销全部已绑定设备的同步凭据。当前没有联动 WireGuard 连接。
+使用授权码、PKCE S256、state 和 nonce。登录请求绑定浏览器，5 分钟内有效且只能使用一次。服务启动时加载发现文档及 JWKS，ES256 签名密钥轮换后需要重启。身份键为 issuer 与 sub。浏览器只持有 HttpOnly、SameSite=Lax 的随机会话 Cookie，HTTPS 下带 Secure。数据库仅保存会话摘要，最长 8 小时且不超过 ID Token 的有效期。退出只结束当前 Outpost 会话。账号禁用会清除此账号的全部控制台会话，恢复后须重新登录。账号禁用同时撤销全部已绑定设备的同步凭据，出口在下次策略刷新时（约 1 秒内）会驱逐该账号设备的 WireGuard 会话并双向断流。
 
 ## 验收
 

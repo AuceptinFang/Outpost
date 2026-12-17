@@ -32,7 +32,8 @@ fn build_ipv4_udp(src: Ipv4Addr, dst: Ipv4Addr, payload: &[u8]) -> Vec<u8> {
 
 fn handshake(client: &mut Tunn, gateway: &mut GatewayEngine, client_addr: SocketAddr, now: i64) {
     let mut buf = [0u8; 2048];
-    let TunnResult::WriteToNetwork(init) = client.format_handshake_initiation(&mut buf, true) else {
+    let TunnResult::WriteToNetwork(init) = client.format_handshake_initiation(&mut buf, true)
+    else {
         panic!("expected handshake initiation");
     };
     let responses = gateway.handle_udp(client_addr, init, now);
@@ -85,10 +86,12 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
         .execute(&mut db)
         .await
         .unwrap();
-    sqlx::query("INSERT INTO users(id, issuer, subject) VALUES (1, 'https://idp.example', 'alice')")
-        .execute(&mut db)
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO users(id, issuer, subject) VALUES (1, 'https://idp.example', 'alice')",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
     sqlx::query(
         "INSERT INTO devices(id, user_id, name, platform, public_key, registered_at)
          VALUES (1, 1, 'laptop', 'macos', ?, ?)",
@@ -174,7 +177,9 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
 
     // 4. Return packet from allowed destination encrypts and decrypts cleanly on client.
     let reply = build_ipv4_udp(allowed_narrow, client_ip, b"hello-back");
-    let (dst_addr, enc_reply) = gateway.handle_tun(&reply, now).expect("return packet allowed");
+    let (dst_addr, enc_reply) = gateway
+        .handle_tun(&reply, now)
+        .expect("return packet allowed");
     assert_eq!(dst_addr, client_addr);
     let TunnResult::WriteToTunnelV4(dec_reply, _) =
         client.decapsulate(Some(IpAddr::V4(Ipv4Addr::LOCALHOST)), &enc_reply, &mut buf)
@@ -206,7 +211,11 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
     let TunnResult::WriteToNetwork(enc_exp) = client.encapsulate(&outbound, &mut buf) else {
         panic!("expected encrypted expired packet");
     };
-    assert!(gateway.handle_udp(client_addr, enc_exp, after_narrow).is_empty());
+    assert!(
+        gateway
+            .handle_udp(client_addr, enc_exp, after_narrow)
+            .is_empty()
+    );
     assert!(gateway.handle_tun(&reply, after_narrow).is_none());
 
     let upper_pkt = build_ipv4_udp(client_ip, allowed_upper, b"still-valid");

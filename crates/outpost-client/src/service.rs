@@ -128,7 +128,11 @@ fn manager() -> Result<Box<dyn ServiceManager>> {
 
 // A privileged service must never execute a user-replaceable development build.
 fn daemon_program() -> Result<PathBuf> {
-    let path = env::current_exe()?.with_file_name(format!("outpostd{}", env::consts::EXE_SUFFIX));
+    let exe = env::current_exe()?;
+    // macOS reports the /usr/local/bin link itself, not the installed program.
+    #[cfg(unix)]
+    let exe = exe.canonicalize()?;
+    let path = exe.with_file_name(format!("outpostd{}", env::consts::EXE_SUFFIX));
     ensure!(
         path.is_file(),
         "请将 outpostd 与 outpost-client 安装在同一目录"
@@ -158,6 +162,14 @@ fn daemon_program() -> Result<PathBuf> {
         );
     }
     Ok(path)
+}
+
+/// The protected directory holding both installed programs.
+pub fn program_dir() -> Result<PathBuf> {
+    Ok(daemon_program()?
+        .parent()
+        .context("找不到安装目录")?
+        .to_path_buf())
 }
 
 fn install_context(program: PathBuf, service: Service) -> Result<ServiceInstallCtx> {

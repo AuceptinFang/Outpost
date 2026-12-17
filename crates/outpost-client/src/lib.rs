@@ -2,6 +2,7 @@
 pub mod ipc;
 pub mod service;
 pub mod tunnel;
+pub mod update;
 use anyhow::{Context, Result, ensure};
 use directories::ProjectDirs;
 use outpost_protocol::device::DeviceConfig;

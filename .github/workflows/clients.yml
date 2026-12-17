@@ -3,6 +3,7 @@ on:
   push:
     paths:
       - "crates/outpost-client/**"
+      - "crates/outpost-gateway/**"
       - "crates/outpost-protocol/**"
       - "packaging/linux/**"
       - "Cargo.*"
@@ -50,4 +51,18 @@ jobs:
         with:
           name: outpost-${{ matrix.platform }}
           path: outpost-${{ matrix.platform }}.*
+          if-no-files-found: error
+      # The exit runs on the console's Linux server and ships with its systemd unit.
+      - name: Build and package the exit
+        if: runner.os == 'Linux'
+        run: |
+          cargo +stable build --release --locked -p outpost-gateway
+          target/release/outpost-gateway --version
+          cp packaging/linux/outpost-gateway.service target/release/
+          tar -czf outpost-gateway-${{ matrix.platform }}.tar.gz -C target/release outpost-gateway outpost-gateway.service
+      - if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: outpost-gateway-${{ matrix.platform }}
+          path: outpost-gateway-${{ matrix.platform }}.tar.gz
           if-no-files-found: error

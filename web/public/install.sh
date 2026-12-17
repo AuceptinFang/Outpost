@@ -8,8 +8,7 @@ fetch() {
 }
 
 main() {
-  version=v0.1.0
-  base="https://github.com/AuceptinFang/Outpost/releases/download/$version"
+  releases=https://github.com/AuceptinFang/Outpost/releases
   server=${1:-}
   case "$server" in
     https://?*|http://localhost:*|http://127.0.0.1:*|--check) ;;
@@ -32,8 +31,10 @@ main() {
     [ "$(id -u)" != 0 ] || fail '请以普通用户执行安装命令，安装时会按需调用 sudo。'
     if [ -e "$service" ]; then
       [ -x "$prefix/outpost-client" ] || fail '检测到已有系统服务，请用原客户端管理或卸载后重装。'
-      printf '已安装，沿用现有版本。\n'
-      "$prefix/outpost-client" --version
+      printf '已安装 %s。\n' "$("$prefix/outpost-client" --version)"
+      if "$prefix/outpost-client" --help | grep -q 'update'; then
+        sudo "$prefix/outpost-client" update || printf '未能更新，继续使用当前版本。\n'
+      fi
       "$prefix/outpost-client" up --server "$server"
       return
     fi
@@ -49,6 +50,15 @@ main() {
     fi
   fi
 
+  # The latest published release, as the CI release workflow created it.
+  latest=$(curl --proto '=https' --proto-redir '=https' -fsSIL --retry 2 --connect-timeout 15 \
+    -o /dev/null -w '%{url_effective}' "$releases/latest") || fail '无法连接 GitHub，请检查网络后重试。'
+  version=${latest#"$releases/tag/"}
+  case "$version" in
+    v[0-9]*.[0-9]*.[0-9]*) case "$version" in *[!v0-9.]*) fail '最新发行版标签无效。' ;; esac ;;
+    *) fail 'GitHub 上还没有发行版。' ;;
+  esac
+  base="$releases/download/$version"
   file="outpost-$os-$arch.tar.gz"
   tmp=$(mktemp -d)
   trap 'rm -r -- "$tmp"' EXIT

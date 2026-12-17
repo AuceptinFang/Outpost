@@ -8,13 +8,13 @@ use boringtun::{
     x25519::{PublicKey, StaticSecret},
 };
 use ipnet::{IpNet, Ipv4Net};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use outpost_protocol::device::GATEWAY_TUNNEL_IP;
 use outpost_protocol::{
     Range,
     device::{DeviceConfig, Scope, TUNNEL_MTU, tunnel_ipv4},
     is_public,
 };
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-use outpost_protocol::device::GATEWAY_TUNNEL_IP;
 use rand_core::{OsRng, RngCore};
 use std::{
     collections::BTreeSet,
@@ -90,10 +90,14 @@ pub struct ClientTunnel {
 }
 
 impl ClientTunnel {
-    pub fn new(secret: StaticSecret, gateway_public: PublicKey, tunnel_ip: Ipv4Addr) -> Result<Self> {
+    pub fn new(
+        secret: StaticSecret,
+        gateway_public: PublicKey,
+        tunnel_ip: Ipv4Addr,
+    ) -> Result<Self> {
         ensure!(
             secret.diffie_hellman(&gateway_public).was_contributory(),
-            "网关公钥无效"
+            "出口公钥无效"
         );
         let index = (OsRng.next_u32() >> 8).max(1);
         let wg = Tunn::new(
@@ -321,7 +325,7 @@ impl TunnelManager {
             Some(key) => key,
             None => {
                 self.stop().await;
-                self.set_error("网关公钥格式无效");
+                self.set_error("出口公钥格式无效");
                 return;
             }
         };
@@ -561,7 +565,7 @@ async fn resolve_endpoint(raw: &str) -> Result<SocketAddr> {
     }
     let mut resolved = tokio::net::lookup_host(raw)
         .await
-        .with_context(|| format!("解析网关地址 {raw} 失败"))?;
+        .with_context(|| format!("解析出口地址 {raw} 失败"))?;
     let mut fallback = None;
     for addr in resolved.by_ref() {
         if addr.is_ipv4() {
@@ -571,7 +575,7 @@ async fn resolve_endpoint(raw: &str) -> Result<SocketAddr> {
             fallback = Some(addr);
         }
     }
-    fallback.with_context(|| format!("未解析到网关地址 {raw}"))
+    fallback.with_context(|| format!("未解析到出口地址 {raw}"))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))]
@@ -588,7 +592,7 @@ async fn run_tunnel(
     let endpoint = resolve_endpoint(&spec.endpoint).await?;
     ensure!(
         endpoint.port() != 0 && !endpoint.ip().is_unspecified() && !endpoint.ip().is_multicast(),
-        "网关地址无效"
+        "出口地址无效"
     );
 
     let mut client = ClientTunnel::new(
@@ -604,7 +608,7 @@ async fn run_tunnel(
     })
     .await
     .context("绑定本地 WireGuard UDP 端口失败")?;
-    udp.connect(endpoint).await.context("连接网关 UDP 失败")?;
+    udp.connect(endpoint).await.context("连接出口 UDP 失败")?;
 
     #[cfg(target_os = "windows")]
     let builder = {
@@ -841,10 +845,26 @@ mod tests {
         let gw = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10));
         let routes = compute_routes(&scopes, 100, gw);
         assert!(!routes.is_empty());
-        assert!(routes.iter().all(|net| !net.contains(&Ipv4Addr::new(203, 0, 113, 10))));
-        assert!(routes.iter().any(|net| net.contains(&Ipv4Addr::new(203, 0, 113, 11))));
-        assert!(routes.iter().all(|net| !net.contains(&Ipv4Addr::new(198, 51, 100, 1))));
-        assert!(routes.iter().all(|net| !net.contains(&Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(
+            routes
+                .iter()
+                .all(|net| !net.contains(&Ipv4Addr::new(203, 0, 113, 10)))
+        );
+        assert!(
+            routes
+                .iter()
+                .any(|net| net.contains(&Ipv4Addr::new(203, 0, 113, 11)))
+        );
+        assert!(
+            routes
+                .iter()
+                .all(|net| !net.contains(&Ipv4Addr::new(198, 51, 100, 1)))
+        );
+        assert!(
+            routes
+                .iter()
+                .all(|net| !net.contains(&Ipv4Addr::new(10, 0, 0, 1)))
+        );
     }
 
     #[test]
@@ -893,7 +913,11 @@ mod tests {
         };
 
         // Out-of-scope or spoofed packets are dropped before WireGuard encapsulation.
-        assert!(client.handle_outbound(&make_pkt(tunnel_ip, denied_dst))?.is_none());
+        assert!(
+            client
+                .handle_outbound(&make_pkt(tunnel_ip, denied_dst))?
+                .is_none()
+        );
         assert!(
             client
                 .handle_outbound(&make_pkt(tunnel_ipv4(8).unwrap(), allowed_dst))?

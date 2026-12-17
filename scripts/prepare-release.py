@@ -1,4 +1,5 @@
-"""Assemble the five native client archives, installers and a SHA-256 manifest."""
+"""Assemble the five native client archives, the two Linux exit archives,
+installers and a SHA-256 manifest."""
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -31,11 +32,19 @@ def main(tag: str, source: Path, dest: Path) -> None:
                     ):
                         raise SystemExit(f"Invalid package: {path}")
             files.append(path)
-    for name in ("install.sh", "install.ps1"):
-        installer = Path("web/public") / name
-        if not re.search(r"(?m)^[ \t]*\$?version\s*=\s*'?" + re.escape(tag) + r"'?$", installer.read_text()):
-            raise SystemExit(f"Update release version in {installer}")
-        files.append(installer)
+    for arch in ("x86_64", "arm64"):
+        name = f"outpost-gateway-linux-{arch}"
+        path = source / name / (name + ".tar.gz")
+        with tarfile.open(path, "r:gz") as archive:
+            members = {m.name: m for m in archive}
+            if sorted(members) != ["outpost-gateway", "outpost-gateway.service"] or not all(
+                m.isfile() and m.size for m in members.values()
+            ) or not members["outpost-gateway"].mode & 0o111:
+                raise SystemExit(f"Invalid package: {path}")
+        files.append(path)
+    # The installers resolve the latest release themselves and carry no version.
+    for name in ("install.sh", "install.ps1", "install-exit.sh"):
+        files.append(Path("web/public") / name)
 
     dest.mkdir(parents=True, exist_ok=False)
     with (dest / "SHA256SUMS").open("w", encoding="ascii", newline="\n") as manifest:

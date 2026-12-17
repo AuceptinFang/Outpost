@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use outpost_client::{Command, Status, directory, ipc, service};
+use outpost_client::{Command, Status, directory, ipc, service, update};
 use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
@@ -18,8 +18,8 @@ use tokio::{
 pub const HELP: &str = "outpost-client up [--server <服务地址>] [--name <设备名>] [--no-browser]
 outpost-client status | sync | down | logout | stop
 以上命令均支持 --json。系统服务由操作系统启动，stop 只用于用户进程。
-outpost-client install | uninstall
-outpost-client check <CIDR,...> | lab <mac|arch> <IP:port> | lab-tun <mac|arch> <IP:port> <vm-public-key> | --version";
+outpost-client install | uninstall | update [--check]
+outpost-client check <CIDR,...> | --version";
 
 fn has_desktop_browser() -> bool {
     if env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some() {
@@ -255,13 +255,13 @@ fn print_status(s: Status) -> Result<()> {
             }
         );
         if let Some(gateway) = c.gateway {
-            println!("网关地址  {}", gateway.endpoint);
+            println!("出口地址  {}", gateway.endpoint);
         }
         if let Some(t) = s.tunnel {
             let state = match t.state.as_str() {
                 "connected" => "已连接",
                 "connecting" => "正在握手",
-                "idle" => "待机（无有效报备或未配置网关）",
+                "idle" => "待机（无有效报备或未配置出口）",
                 "disabled" => "未启用（请运行 sudo outpost-client install 安装系统服务）",
                 "error" => "异常",
                 other => other,
@@ -296,6 +296,8 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
     match args.as_slice() {
         [cmd] if cmd == "install" => return service::install(),
         [cmd] if cmd == "uninstall" => return service::uninstall(),
+        [cmd] if cmd == "update" => return update::run(false).await,
+        [cmd, flag] if cmd == "update" && flag == "--check" => return update::run(true).await,
         _ => (),
     }
     let json = args.iter().any(|v| v == "--json");
@@ -412,7 +414,9 @@ mod tests {
     fn parses_valid_loopback_callback_and_rejects_mismatched_state() {
         let state = "abcdefghijklmnop1234567890";
         let grant = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abc";
-        let req = format!("GET /callback?grant={grant}&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+        let req = format!(
+            "GET /callback?grant={grant}&state={state} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
         assert_eq!(parse_callback_query(&req, state).as_deref(), Some(grant));
         assert_eq!(parse_callback_query(&req, "wrong-state"), None);
         assert_eq!(

@@ -1,4 +1,4 @@
-//! Resident WireGuard gateway daemon (`outpost-gateway serve` & `keygen`).
+//! Resident WireGuard gateway daemon (`outpost-gateway serve` & `public-key`).
 //! Opens one TUN interface for the tunnel pool, enforces per-packet policy in
 //! memory using read-only SQLite snapshots, and relies on OS IPv4 forwarding/NAT.
 use anyhow::{Context, Result, bail, ensure};
@@ -35,29 +35,79 @@ fn now_unix() -> i64 {
         .as_secs() as i64
 }
 
-pub fn keygen(args: &[String]) -> Result<()> {
-    let path = match args {
-        [p] => PathBuf::from(p),
-        _ => bail!("usage: outpost-gateway keygen <PRIVATE_KEY_FILE>"),
-    };
-    ensure!(!path.exists(), "key file already exists: {}", path.display());
-    let secret = StaticSecret::random_from_rng(OsRng);
-    let public = PublicKey::from(&secret);
-    let encoded_secret = STANDARD.encode(secret.to_bytes());
-    let encoded_public = STANDARD.encode(public.as_bytes());
-    #[cfg(unix)]
-    {
-        use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let mut file = fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .with_context(|| format!("create {}", path.display()))?;
-        writeln!(file, "{encoded_secret}")?;
+// Package defaults. An administrator overrides them with OUTPOST_GATEWAY_* in
+// /etc/outpost/gateway.env; the service never takes command-line options.
+const DEFAULT_DB: &str = "/var/lib/outpost/outpost.sqlite3";
+const DEFAULT_KEY: &str = "/etc/outpost/gateway.key";
+const DEFAULT_LISTEN: &str = "0.0.0.0:51820";
+const KEY_NAME: &str = "gateway.key";
+
+fn var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn key_path(var: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    if let Some(path) = var("OUTPOST_GATEWAY_KEY") {
+        return path.into();
     }
-    println!("{encoded_public}");
+    // Under systemd the unit hands the key over with LoadCredential.
+    match var("CREDENTIALS_DIRECTORY") {
+        Some(dir) => Path::new(&dir).join(KEY_NAME),
+        None => DEFAULT_KEY.into(),
+    }
+}
+
+/// Load the private key, creating it (0600, in a 0700 directory) on first use.
+fn ensure_key(path: &Path) -> Result<StaticSecret> {
+    if !path.exists() {
+        #[cfg(unix)]
+        {
+            use std::{
+                io::Write,
+                os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+            };
+            if let Some(dir) = path.parent().filter(|d| !d.exists()) {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)
+                    .with_context(|| format!("create {}", dir.display()))?;
+            }
+            let secret = StaticSecret::random_from_rng(OsRng);
+            let mut file = fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .with_context(|| format!("create {}", path.display()))?;
+            writeln!(file, "{}", STANDARD.encode(secret.to_bytes()))?;
+        }
+    }
+    load_secret(path)
+}
+
+/// `outpost-gateway public-key`: print the exit's public key for the console's
+/// settings, creating the private key on first use.
+pub fn public_key(args: &[String]) -> Result<()> {
+    ensure!(args.is_empty(), "usage: outpost-gateway public-key");
+    let secret = ensure_key(&key_path(&var))?;
+    println!("{}", STANDARD.encode(PublicKey::from(&secret).as_bytes()));
     Ok(())
+}
+
+/// The interface of the lowest-metric IPv4 default route in /proc/net/route.
+fn default_route(table: &str) -> Option<String> {
+    table
+        .lines()
+        .skip(1)
+        .filter_map(|line| {
+            let f: Vec<&str> = line.split_whitespace().collect();
+            let flags = u16::from_str_radix(f.get(3)?, 16).ok()?;
+            (f.get(1) == Some(&"00000000") && f.get(7) == Some(&"00000000") && flags & 1 == 1)
+                .then(|| Some((f.get(6)?.parse::<u32>().ok()?, f[0].to_owned())))?
+        })
+        .min()
+        .map(|(_, iface)| iface)
 }
 
 fn load_secret(path: &Path) -> Result<StaticSecret> {
@@ -85,43 +135,64 @@ struct ServeArgs {
     key: PathBuf,
     listen: SocketAddr,
     tun_name: String,
+    // Read only by the Linux NAT setup.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     nat_out: Option<String>,
 }
 
-fn parse_serve_args(args: &[String]) -> Result<ServeArgs> {
-    let mut db = None;
-    let mut key = None;
-    let mut listen: SocketAddr = "0.0.0.0:51820".parse()?;
-    let mut tun_name = if cfg!(target_os = "macos") {
-        String::new()
-    } else {
-        "outpost0".to_owned()
+fn settings(var: &dyn Fn(&str) -> Option<String>, routes: &str, linux: bool) -> Result<ServeArgs> {
+    let listen = var("OUTPOST_GATEWAY_LISTEN").unwrap_or_else(|| DEFAULT_LISTEN.into());
+    let nat_out = match var("OUTPOST_GATEWAY_NAT_OUT") {
+        Some(_) if !linux => bail!("OUTPOST_GATEWAY_NAT_OUT is only supported on Linux"),
+        Some(iface) => Some(iface),
+        None if linux => Some(default_route(routes).context(
+            "no IPv4 default route; set OUTPOST_GATEWAY_NAT_OUT to the egress interface",
+        )?),
+        None => None,
     };
-    let mut nat_out = None;
-
-    let mut iter = args.iter();
-    while let Some(flag) = iter.next() {
-        let val = iter
-            .next()
-            .with_context(|| format!("missing value for {flag}"))?;
-        match flag.as_str() {
-            "--db" => db = Some(PathBuf::from(val)),
-            "--key" => key = Some(PathBuf::from(val)),
-            "--listen" => listen = val.parse().context("invalid --listen IP:port")?,
-            "--tun" => tun_name = val.clone(),
-            "--nat-out" => nat_out = Some(val.clone()),
-            _ => bail!(
-                "usage: outpost-gateway serve --db <SQLITE_PATH> --key <PRIVATE_KEY_FILE> [--listen 0.0.0.0:51820] [--tun outpost0] [--nat-out <IFACE>]"
-            ),
-        }
-    }
     Ok(ServeArgs {
-        db: db.context("missing --db <SQLITE_PATH>")?,
-        key: key.context("missing --key <PRIVATE_KEY_FILE>")?,
-        listen,
-        tun_name,
+        db: var("OUTPOST_GATEWAY_DB")
+            .unwrap_or_else(|| DEFAULT_DB.into())
+            .into(),
+        key: key_path(var),
+        listen: listen
+            .parse()
+            .with_context(|| format!("invalid OUTPOST_GATEWAY_LISTEN {listen}"))?,
+        tun_name: var("OUTPOST_GATEWAY_TUN")
+            .unwrap_or_else(|| if linux { "outpost0" } else { "" }.into()),
         nat_out,
     })
+}
+
+#[cfg(target_os = "linux")]
+fn run_nft(args: &[&str], input: Option<&str>) -> Result<()> {
+    use std::{
+        io::Write,
+        process::{Command, Stdio},
+    };
+    let mut child = Command::new("nft")
+        .args(args)
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("cannot start nft")?;
+    let written = if let Some(text) = input {
+        child.stdin.take().unwrap().write_all(text.as_bytes())
+    } else {
+        Ok(())
+    };
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        let detail = String::from_utf8_lossy(&out.stderr);
+        bail!("nft failed ({}): {}", out.status, detail.trim());
+    }
+    written?;
+    Ok(())
 }
 
 #[cfg(target_os = "linux")]
@@ -141,7 +212,7 @@ impl NatGuard {
                 && iface
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-            "invalid --nat-out interface name"
+            "invalid OUTPOST_GATEWAY_NAT_OUT interface name"
         );
         let subnet = outpost_protocol::device::TUNNEL_NETWORK;
         let rules = format!(
@@ -150,7 +221,7 @@ impl NatGuard {
              add chain ip {NAT_TABLE} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}\n\
              add rule ip {NAT_TABLE} postrouting oifname \"{iface}\" ip saddr {subnet} masquerade\n"
         );
-        crate::lab::exec("nft", &["-f", "-"], Some(&rules))
+        run_nft(&["-f", "-"], Some(&rules))
             .context("install nftables masquerade rule for gateway tunnel subnet")?;
         Ok(Self { installed: true })
     }
@@ -160,7 +231,7 @@ impl NatGuard {
 impl Drop for NatGuard {
     fn drop(&mut self) {
         if self.installed {
-            let _ = crate::lab::exec("nft", &["delete", "table", "ip", NAT_TABLE], None);
+            let _ = run_nft(&["delete", "table", "ip", NAT_TABLE], None);
         }
     }
 }
@@ -179,21 +250,23 @@ async fn refresh_policy(engine: &mut GatewayEngine, db: &mut SqliteConnection) -
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<()> {
-    let cfg = parse_serve_args(args)?;
+    ensure!(
+        args.is_empty(),
+        "usage: outpost-gateway serve (configure with OUTPOST_GATEWAY_DB, _KEY, _LISTEN, _TUN, _NAT_OUT)"
+    );
+    let linux = cfg!(target_os = "linux");
+    let routes = if linux {
+        fs::read_to_string("/proc/net/route").context("read /proc/net/route")?
+    } else {
+        String::new()
+    };
+    let cfg = settings(&var, &routes, linux)?;
     let secret = load_secret(&cfg.key)?;
-
     #[cfg(target_os = "linux")]
-    {
-        if fs::read_to_string("/proc/sys/net/ipv4/ip_forward")
-            .map(|s| s.trim() == "1")
-            .unwrap_or(false)
-            == false
-        {
-            eprintln!(
-                "warning: /proc/sys/net/ipv4/ip_forward is not 1; forwarded traffic will not leave the host"
-            );
-        }
-    }
+    ensure!(
+        fs::read_to_string("/proc/sys/net/ipv4/ip_forward").is_ok_and(|s| s.trim() == "1"),
+        "IPv4 forwarding is off; the installer enables it in /etc/sysctl.d/90-outpost-gateway.conf"
+    );
 
     let options = SqliteConnectOptions::new()
         .filename(&cfg.db)
@@ -219,10 +292,6 @@ pub async fn run(args: &[String]) -> Result<()> {
     let interrupt = Arc::new(InterruptEvent::new()?);
     #[cfg(target_os = "linux")]
     let _nat = NatGuard::setup(cfg.nat_out.as_deref())?;
-    #[cfg(not(target_os = "linux"))]
-    if cfg.nat_out.is_some() {
-        bail!("--nat-out is only supported on Linux");
-    }
 
     let udp = UdpSocket::bind(cfg.listen)
         .await
@@ -332,6 +401,71 @@ pub async fn run(args: &[String]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const ROUTES: &str =
+        "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
+wg0\t00000000\t00000000\t0001\t0\t0\t600\t00000000\t0\t0\t0
+ens18\t00000000\t0111630A\t0003\t0\t0\t100\t00000000\t0\t0\t0
+ens18\t0011630A\t00000000\t0001\t0\t0\t100\t80FFFFFF\t0\t0\t0
+down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
+";
+
+    #[test]
+    fn package_defaults_need_no_configuration() -> Result<()> {
+        let cfg = settings(&|_| None, ROUTES, true)?;
+        assert_eq!(cfg.db, Path::new(DEFAULT_DB));
+        assert_eq!(cfg.key, Path::new(DEFAULT_KEY));
+        assert_eq!(cfg.listen, "0.0.0.0:51820".parse()?);
+        assert_eq!(cfg.tun_name, "outpost0");
+        assert_eq!(cfg.nat_out.as_deref(), Some("ens18"));
+        assert!(settings(&|_| None, "Iface\n", true).is_err());
+        assert_eq!(settings(&|_| None, "", false)?.nat_out, None);
+        Ok(())
+    }
+
+    #[test]
+    fn environment_overrides_defaults() -> Result<()> {
+        let env = |name: &str| {
+            let value = match name {
+                "CREDENTIALS_DIRECTORY" => "/run/credentials/outpost-gateway.service",
+                "OUTPOST_GATEWAY_DB" => "/srv/outpost.sqlite3",
+                "OUTPOST_GATEWAY_LISTEN" => "100.120.87.76:51821",
+                "OUTPOST_GATEWAY_NAT_OUT" => "eth1",
+                _ => return None,
+            };
+            Some(value.to_owned())
+        };
+        let cfg = settings(&env, "", true)?;
+        assert_eq!(
+            cfg.key,
+            Path::new("/run/credentials/outpost-gateway.service/gateway.key")
+        );
+        assert_eq!(cfg.db, Path::new("/srv/outpost.sqlite3"));
+        assert_eq!(cfg.listen, "100.120.87.76:51821".parse()?);
+        assert_eq!(cfg.nat_out.as_deref(), Some("eth1"));
+        assert!(settings(&env, "", false).is_err());
+        let bad = |name: &str| (name == "OUTPOST_GATEWAY_LISTEN").then(|| "nope".to_owned());
+        assert!(settings(&bad, ROUTES, true).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn key_is_created_once_and_kept() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("etc/outpost").join(KEY_NAME);
+        let first = ensure_key(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&path)?.permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(path.parent().unwrap())?.permissions().mode() & 0o777,
+                0o700
+            );
+        }
+        assert_eq!(ensure_key(&path)?.to_bytes(), first.to_bytes());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn failed_refresh_evicts_peers_and_recovery_respects_disablement() -> Result<()> {

@@ -18,13 +18,27 @@ if (!$checkOnly -and $env:OUTPOST_CLIENT_DIR) {
 }
 if (!$checkOnly -and (Get-Service -Name outpostd -ErrorAction SilentlyContinue)) {
     if (!(Test-Path $cli)) { throw 'An existing Outpost service uses a different location.' }
+    if ((& $cli --help) -match 'update') {
+        & $cli update
+        if ($LASTEXITCODE) { Write-Warning 'Update failed. Keeping the installed version.' }
+    }
     & $cli up --server $Server
     if ($LASTEXITCODE) { throw 'Login failed.' }
     return
 }
 
-$version = 'v0.1.0'
-$base = "https://github.com/AuceptinFang/Outpost/releases/download/$version"
+# The latest published release, as the CI release workflow created it.
+$releases = 'https://github.com/AuceptinFang/Outpost/releases'
+$request = [Net.HttpWebRequest]::Create("$releases/latest")
+$request.Method = 'HEAD'
+$response = $request.GetResponse()
+$latest = $response.ResponseUri.AbsoluteUri
+$response.Close()
+if ($latest -notmatch '^https://github\.com/AuceptinFang/Outpost/releases/tag/(v[0-9]+\.[0-9]+\.[0-9]+)$') {
+    throw 'Could not find the latest release on GitHub.'
+}
+$version = $Matches[1]
+$base = "$releases/download/$version"
 $file = 'outpost-windows-x86_64.zip'
 $tmp = Join-Path ([IO.Path]::GetTempPath()) ([Guid]::NewGuid().ToString())
 New-Item -ItemType Directory -Path $tmp | Out-Null

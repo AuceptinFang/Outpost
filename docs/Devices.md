@@ -7,7 +7,7 @@
 安装脚本会从 [GitHub Releases](https://github.com/AuceptinFang/Outpost/releases) 下载当前版本。可以先点击「查看脚本」。只验证下载、校验和与客户端版本时，在 Unix 终端执行下面的命令，不需要 sudo。
 
 ```sh
-curl -fsSL https://github.com/AuceptinFang/Outpost/releases/download/v0.1.0/install.sh | sh -s -- --check
+curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install.sh | sh -s -- --check
 ```
 
 - 桌面默认自动打开浏览器。如果没打开，请执行 `outpost-client up --no-browser --server https://你的控制台地址`，打开终端中的链接。浏览器和终端不必在同一台机器。
@@ -16,7 +16,15 @@ curl -fsSL https://github.com/AuceptinFang/Outpost/releases/download/v0.1.0/inst
 
 ### 更新和卸载
 
-重复运行安装命令会复用已注册服务。升级时先执行 `outpost-client down`，用下面的卸载命令注销服务，保留身份，再从更新后的控制台复制安装命令。请使用原操作账号。
+安装脚本总是安装 GitHub 上的最新发行版，即 **Publish clients** 工作流发布的版本。升级客户端用 CLI：
+
+- `outpost-client update --check`：查看是否有新版本，不需要管理员权限。
+- `sudo outpost-client update`：升级到最新发行版。Windows 在管理员 PowerShell 中运行 `outpost-client update`。
+- 重复运行安装命令会复用已注册服务，先升级再登录。
+
+升级只升不降。新版本的安装包必须与该发行版 `SHA256SUMS` 中的校验值一致，新 `outpost-client --version` 必须报出发行版的版本号，满足后才会替换 `outpost-client` 与 `outpostd` 并重启服务，期间隧道会短暂中断。任何一步失败都保留原程序。设备身份不受影响，无需重新配对。
+
+v0.1.0 没有 `update` 命令。先执行 `outpost-client down`，用下面的卸载命令注销服务，保留身份，再重新运行安装命令。请使用原操作账号。
 
 彻底退出账号时，先在联网状态下执行 `outpost-client logout`，确认成功后再注销服务。卸载命令保留程序文件，便于重装。
 
@@ -52,7 +60,7 @@ Server 提供浏览器登录、设备管理和配置。只有启用 [OIDC](OIDC.
 | --- | --- | --- |
 | Linux | systemd 的 `outpostd.service`，使用动态服务账号，能力限制为 `CAP_NET_ADMIN` | `/run/outpostd/control.sock`，按连接方的 UID 检查 |
 | macOS | launchd 的 `org.outpost.outpostd`，系统级 LaunchDaemon | `/var/run/outpostd/control.sock`，按连接方的 UID 检查 |
-| Windows | Windows 服务 `outpostd`，由系统服务管理器启动 | 本机命名管道 `\\.\pipe\outpostd`，按 SID 设置访问控制，CLI 核对服务进程 ID |
+| Windows | Windows 服务 `outpostd`，由系统服务管理器启动 | 本机命名管道 `\\.\pipe\outpostd`，按 SDDL 授权交互登录用户（`IU`）与管理员，CLI 核对服务进程 ID |
 
 管理员先将两个程序放入同一受保护目录。Unix 上，`outpostd` 和各级父目录应由 root 持有，组和其他用户不可写。Windows 上使用 Program Files 下的安装目录，并将官方 `wintun.dll` 放在 `outpostd.exe` 同目录。注册命令无需参数，直接使用已安装的程序路径，不复制开发目录中的文件；Unix 下通过 `sudo` 安装时会自动授权当前调用用户（`SUDO_UID`），Windows 下允许交互登录用户与管理员操作。
 
@@ -81,7 +89,7 @@ cargo build --locked -p outpost-client
 target/debug/outpost-client up --server http://127.0.0.1:8700 --name my-laptop
 ```
 
-打开命令输出中的链接，登录后进入「设备 → 添加设备」，输入终端显示的配对码。只绑定本人发起且公钥与终端一致的设备。异机访问时 Server 地址必须使用 HTTPS，默认回环监听需由可信反向代理提供服务，详见 OIDC 文档。
+桌面环境会自动打开浏览器完成登录绑定；若使用 `--no-browser` 或在无头环境运行，打开命令输出的带码链接即可核对公钥并一键确认绑定。只绑定本人发起且公钥与终端一致的设备。异机访问时 Server 地址必须使用 HTTPS，默认回环监听需由可信反向代理提供服务，详见 OIDC 文档。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -96,7 +104,7 @@ target/debug/outpost-client up --server http://127.0.0.1:8700 --name my-laptop
 
 ## 策略变更推送
 
-升级 Server 和 `outpostd` 并重启后，已配对的在线设备会自动监听变更，无需重新配对。新增或撤销报备后，Server 会通知该账号的所有在线设备立即同步。撤销设备、禁用账号会通知受影响的设备，修改全局设置会通知所有设备。网关仍按自己的周期每秒刷新一次策略。
+升级 Server 和 `outpostd` 并重启后，已配对的在线设备会自动监听变更，无需重新配对。新增或撤销报备后，Server 会通知该账号的所有在线设备立即同步。撤销设备、禁用账号会通知受影响的设备，修改全局设置会通知所有设备。出口仍按自己的周期每秒刷新一次策略。
 
 设备用同步响应中的 `X-Outpost-Policy-Version` 和设备令牌发起 `POST /api/v1/client/watch` 长轮询。Server 在事务提交后发送通知，客户端再通过原有的 `/sync` 获取完整配置。空闲时只续订监听，不定时拉取配置。监听中断后客户端自动重连，Server 会核对版本，补上断线期间的变更。连续重连失败时客户端会清空配置、停止隧道，恢复连接后重新同步。旧版客户端或不支持推送的旧版 Server 仍按原周期同步。
 
@@ -104,10 +112,10 @@ target/debug/outpost-client up --server http://127.0.0.1:8700 --name my-laptop
 
 ## Server 网页配置
 
-- 「设置」可调整旧版客户端同步周期（默认 15 秒，范围 5 至 120 秒）、允许注册新设备、网关地址和网关公钥。关闭注册会同时取消待确认配对。地址和公钥须同时填写或留空。管理员名单仍由 Server 环境变量配置。
+- 「设置」可调整旧版客户端同步周期（默认 15 秒，范围 5 至 120 秒）、允许注册新设备、出口地址和出口公钥。关闭注册会同时取消待确认配对。地址和公钥须同时填写或留空。管理员名单仍由 Server 环境变量配置。
 - 「设备」按最近联系时间计算在线状态。每次续订监听会更新在线状态，超过 55 秒未续订视为离线，执行 `down` 后立即离线。管理端可看全部设备，普通用户只看到本人的设备。
-- 已批准的设备会收到登记的网关公开信息、本设备的隧道地址（`10.126.0.0/16`）以及本人的有效报备范围与到期时间。重叠部分按最新提交覆盖，撤销或过期不恢复旧授权。同步失败时丢弃内存中的配置并重试。
-- 系统服务模式（`sudo outpost-client install`）下，`outpostd` 在收到网关配置与有效报备后会自动建立 TUN 网卡与 WireGuard 隧道，按报备 CIDR 动态增删系统路由（自动排除网关自身公网 IP 防止回环），并在 `down`、`logout`、报备到期或服务退出时自动回收路由与网卡。用户进程模式仅同步配置，不修改系统路由。网关侧服务部署见 [Gateway](Gateway.md)。
+- 已批准的设备会收到登记的出口公开信息、本设备的隧道地址（`10.126.0.0/16`）以及本人的有效报备范围与到期时间。重叠部分按最新提交覆盖，撤销或过期不恢复旧授权。同步失败时丢弃内存中的配置并重试。
+- 系统服务模式（`sudo outpost-client install`）下，`outpostd` 在收到出口配置与有效报备后会自动建立 TUN 网卡与 WireGuard 隧道，按报备 CIDR 动态增删系统路由（自动排除出口自身公网 IP 防止回环），并在 `down`、`logout`、报备到期或服务退出时自动回收路由与网卡。用户进程模式仅同步配置，不修改系统路由。出口侧服务部署见 [Gateway](Gateway.md)。
 
 ## 回归测试
 

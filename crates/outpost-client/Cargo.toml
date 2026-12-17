@@ -26,17 +26,16 @@ boringtun = "0.7.1"
 ipnet.workspace = true
 rand_core = { version = "0.6", features = ["getrandom"] }
 sha2 = "0.10"
-smoltcp = { version = "0.14", default-features = false, features = ["proto-ipv4"] }
-
-[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
-socket2 = { version = "0.6", features = ["all"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "linux", target_os = "windows"))'.dependencies]
 tun-rs = { version = "2.8.18", default-features = false, features = ["interruptible"] }
 
 [target.'cfg(unix)'.dependencies]
+flate2 = "1.1.11"
 rustix = { version = "1", features = ["process"] }
+tar = { version = "0.4.47", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-service = "0.8.1"
 widestring = "1"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }

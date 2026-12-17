@@ -1,0 +1,35 @@
+# Installed by install-exit.sh. Override settings in /etc/outpost/gateway.env
+# (OUTPOST_GATEWAY_DB, _LISTEN, _TUN, _NAT_OUT) or with a drop-in.
+[Unit]
+Description=Outpost exit
+Wants=network-online.target
+After=network-online.target outpost-server.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+EnvironmentFile=-/etc/outpost/gateway.env
+LoadCredential=gateway.key:/etc/outpost/gateway.key
+ExecStart=/usr/local/lib/outpost/outpost-gateway serve
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+UMask=0077
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_READ_SEARCH
+DevicePolicy=closed
+DeviceAllow=/dev/net/tun rw
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_NETLINK AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=/etc/outpost
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target
