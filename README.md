@@ -1,74 +1,53 @@
 # Outpost
 
-Outpost 为团队提供设备登录、限时路由规则和出口访问控制。使用者在网页中登记目标与用途，客户端自动同步有效规则。管理员在控制台管理账号、设备与访问记录。
+面向团队的按需透明出口工具：在网页报备目标 IP/域名和时长，客户端自动走 WireGuard 隧道直连（免配代理），到期或撤销自动断流，全程留审计记录。
 
 ## 安装客户端
 
-**最简单的方式**是登录团队的 Outpost 控制台，在「设备」或「使用说明」中复制安装命令，在需要接入的电脑上运行。命令已经包含控制台地址。请先核对域名和[安装脚本](web/public/install.sh)。
+登录控制台在「设备」或「使用说明」直接复制带好地址的安装命令；也可以手动把下面第一行换成你的控制台地址运行：
 
-### Linux 和 macOS
-
-需要普通用户账号、sudo、curl 和 tar。Linux 还需要 systemd、iproute2 和可用的 `/dev/net/tun`。发行包覆盖 x86_64、ARM64，Linux 构建使用 glibc。
-
-没有打开控制台时也可以从 GitHub 安装。把第一行替换为团队提供的 HTTPS 控制台地址。
+**macOS / Linux**（普通用户运行，自动请求 `sudo`；Linux 需 `systemd`、`iproute2`、`/dev/net/tun`）：
 
 ```sh
 OUTPOST_SERVER='https://outpost.example.org'
 curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install.sh | sh -s -- "$OUTPOST_SERVER"
 ```
 
-脚本识别平台，下载 GitHub 上的最新发行版并校验 SHA-256，然后调用 sudo 注册系统服务。终端会发起登录。桌面环境按浏览器提示完成 SSO，SSH 用户在自己的浏览器打开终端给出的链接，核对设备后确认绑定。
-
-### Windows x64
-
-用管理员身份打开 64 位 PowerShell，替换第一行地址并执行。脚本会从 Wintun 官网下载并校验驱动。安装后重新打开终端即可使用 CLI。
+**Windows x64**（管理员 PowerShell 运行，自动装 Wintun，装完重开终端）：
 
 ```powershell
 $Server = 'https://outpost.example.org'
 & ([scriptblock]::Create((curl.exe -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install.ps1 | Out-String))) -Server $Server
 ```
 
-## 首次使用
+装完会自动打开浏览器完成 SSO 登录；SSH 远程终端按提示打开链接点一次确认即可。
 
-1. 运行 `outpost-client status`，确认连接的是系统服务且配置已同步。没有有效规则时隧道会待机。
-2. 在控制台选择「新增路由规则」，填写已获授权的公网 IPv4、/24 至 /32 网段或域名、用途和时长。阅读使用协议后保存。域名在提交时解析为 IPv4 地址。
-3. 等待自动同步或执行 `outpost-client sync`。再次运行 `outpost-client status` 查看隧道状态和上次握手时间。
-4. 不再需要时撤销规则。用 `outpost-client down` 暂停本机，用 `outpost-client up` 恢复。共用电脑交还前执行 `outpost-client logout`。
+## 日常使用
 
-升级客户端时运行 `sudo outpost-client update`（Windows 在管理员 PowerShell 中运行 `outpost-client update`），它会安装 GitHub 上的最新发行版。`outpost-client update --check` 只查看是否有新版本。
+在控制台点「新增路由规则」填目标（公网 IPv4、`/24`～`/32` 或域名）与时长，保存后客户端自动拉起隧道，直接访问目标即可。
 
-遇到问题时查看[安装、更新与卸载说明](docs/Devices.md)。也可以[下载发行包及校验文件](https://github.com/AuceptinFang/Outpost/releases/latest)。客户端不需要 OIDC 客户端密钥。
+| 命令 | 说明 |
+| --- | --- |
+| `outpost-client status` | 查看隧道与生效规则 |
+| `outpost-client down` / `up` | 暂停 / 恢复本机 |
+| `outpost-client logout` | 解绑本机（交还共用电脑前执行） |
+| `sudo outpost-client update` | 升级客户端（Windows 管理员终端去掉 `sudo`；加 `--check` 仅检查） |
 
-## 流量审计与通知
+## 服务端部署（Linux）
 
-管理员可查看按用户、目标 IP、时间窗口和放行结果聚合的双向流量。服务端可将报备和撤销事件推送到管理员 Webhook，并将报备与流量增量写入阿里云 SLS。外部投递默认关闭。详见[部署变量、审计字段与健康检查](docs/Audit.md)。
+控制台和出口服务装在同一台机器上（需 `systemd`、`nftables`、`/dev/net/tun`）：
 
-## 部署与发布
-
-以下由管理员在一台 Linux 服务器上完成。控制台和出口服务装在同一台机器上，需要 systemd、nftables 和 `/dev/net/tun`。下面以 `https://outpost.example.com` 作为控制台地址。
-
-1. 安装：
-
+1. 安装（升级也重跑这一句，配置与数据保留）：
    ```sh
    curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install-server.sh | sudo sh
    ```
+2. 在 SSO 建应用（回调填 `https://你的域名/auth/callback`），将配置写入 `/etc/outpost/server.env`，密钥写入 `/etc/outpost/oidc.secret`（权限 `600`）。
+3. 重跑第 1 步启动服务，记下输出的**出口公钥**。
+4. 用 Caddy / Nginx 将 `https://你的域名` 反代到 `127.0.0.1:8700`（读超时 `>= 30s`），防火墙放行 **UDP 51820**。
+5. 登录网页点右上角复制「账号标识」填进 `OUTPOST_OIDC_ADMIN_SUBJECTS` 并 `sudo systemctl restart outpost-server`，再进「设置」填入 `服务器地址:51820` 和出口公钥。
 
-   脚本从 GitHub 下载最新发行版并校验 SHA-256，安装控制台 `outpost-server` 和出口服务 `outpost-gateway`，并生成配置文件 `/etc/outpost/server.env`。
+## 开发与文档
 
-2. 在 SSO 里为 Outpost 新建应用，回调地址填 `https://outpost.example.com/auth/callback`。把签发方地址、客户端 ID 和控制台地址填进 `/etc/outpost/server.env`，客户端密钥写进 `/etc/outpost/oidc.secret`，权限设为 600。
-
-3. 再运行一次第 1 步的命令。这次会启动控制台和出口服务，最后打印出口公钥。
-
-4. 用 Nginx 或 Caddy 把 `https://outpost.example.com` 转发到 `127.0.0.1:8700`，读取超时设为 30 秒以上。服务器放行 UDP 51820。
-
-5. 用浏览器登录控制台，点右上角的账号，复制「账号标识」，填进 `/etc/outpost/server.env` 的 `OUTPOST_OIDC_ADMIN_SUBJECTS`，运行 `sudo systemctl restart outpost-server`。刷新页面后进入「设置」，出口地址填 `服务器地址:51820`，出口公钥填第 3 步打印的那串。
-
-升级时再运行第 1 步的命令，配置、密钥和数据都会保留。出口服务的默认值和覆盖方式见 [出口服务](docs/Gateway.md)，登录的其他选项见 [OIDC](docs/OIDC.md)。
-
-### 发布
-
-发布跟 `main` 绑定：把 Cargo 工作区版本（如 `0.1.1`）和锁文件的改动合进 `main`，**Publish clients** 工作流会在测试和各平台构建通过后，以 `v0.1.1` 发布五个平台的客户端、两个 Linux 服务端包（控制台加出口服务）、安装脚本与 `SHA256SUMS`。已发布的版本不会重发，也可以在 GitHub Actions 里手动运行这个工作流补发当前版本。发布后，新安装直接取这个版本；已安装的客户端运行 `sudo outpost-client update`（Windows 在管理员终端运行 `outpost-client update`）升级，服务端重新运行安装命令升级。
-
-### 从源码构建
-
-需要 Rust、Node.js 和 pnpm。运行 `pnpm install --frozen-lockfile` 和 `pnpm build`，程序在 `target/release/`。
+- 源码构建（需 Rust / Node / pnpm）：`pnpm install --frozen-lockfile && pnpm build`，产物在 `target/release/`。
+- 发布：改 `Cargo.toml` 版本与 `Cargo.lock` 合入 `main` 自动触发 GitHub Releases 构建。
+- 详细说明：[客户端与卸载](docs/Devices.md) · [出口与规则](docs/Gateway.md) · [OIDC 与反代](docs/OIDC.md) · [审计、Webhook 与 SLS](docs/Audit.md) · [发行包](https://github.com/AuceptinFang/Outpost/releases/latest)
