@@ -39,6 +39,10 @@ $Server = 'https://outpost.example.org'
 
 遇到问题时查看[安装、更新与卸载说明](docs/Devices.md)。也可以[下载发行包及校验文件](https://github.com/AuceptinFang/Outpost/releases/latest)。客户端不需要 OIDC 客户端密钥。
 
+## 流量审计与通知
+
+管理员可查看按用户、目标 IP、时间窗口和放行结果聚合的双向流量。服务端可将报备和撤销事件推送到管理员 Webhook，并将报备与流量增量写入阿里云 SLS。外部投递默认关闭。详见[部署变量、审计字段与健康检查](docs/Audit.md)。
+
 ## 部署与发布
 
 以下步骤由管理员在服务器上完成。
