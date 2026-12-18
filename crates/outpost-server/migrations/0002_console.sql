@@ -9,9 +9,17 @@ CREATE TABLE console_settings (
     enrollment_open INTEGER NOT NULL DEFAULT 1 CHECK(enrollment_open IN (0, 1)),
     -- One optional gateway identity per deployment. Only public metadata is stored.
     gateway_endpoint TEXT NOT NULL DEFAULT '',
-    gateway_public_key TEXT NOT NULL DEFAULT ''
+    gateway_public_key TEXT NOT NULL DEFAULT '',
+    -- Device configuration changes independently of the settings revision.
+    gateway_revision INTEGER NOT NULL DEFAULT 1
 ) STRICT;
 INSERT INTO console_settings (id, max_hours, default_hours, audit_minutes) VALUES (1, 24, 24, 20);
+
+CREATE TRIGGER gateway_changed AFTER UPDATE OF gateway_endpoint,gateway_public_key ON console_settings
+WHEN NEW.gateway_endpoint IS NOT OLD.gateway_endpoint OR NEW.gateway_public_key IS NOT OLD.gateway_public_key
+BEGIN
+    UPDATE console_settings SET gateway_revision=NEW.gateway_revision+1 WHERE id=NEW.id;
+END;
 
 -- Control-plane actions are distinct from network flow records.
 CREATE TABLE console_events (
@@ -61,3 +69,14 @@ CREATE TABLE audit_status (
     dropped_packets INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 INSERT INTO audit_status(id) VALUES (1);
+
+-- Counters accumulated while SLS is enabled, separate from local totals and
+-- from immutable outbox entries that may already have reached the receiver.
+CREATE TABLE audit_sls_pending (
+    flow_id INTEGER PRIMARY KEY REFERENCES audit_flows(id) ON DELETE CASCADE,
+    event_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    packets INTEGER NOT NULL,
+    bytes INTEGER NOT NULL
+) STRICT;
+CREATE INDEX audit_sls_due ON audit_sls_pending(due_at, flow_id);

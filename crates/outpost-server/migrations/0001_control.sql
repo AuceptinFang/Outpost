@@ -20,7 +20,11 @@ CREATE TABLE devices (
     platform TEXT NOT NULL DEFAULT '',
     last_seen_at INTEGER,
     online_until INTEGER,
-    token_digest BLOB CHECK(length(token_digest) = 32)
+    token_digest BLOB CHECK(length(token_digest) = 32),
+    -- last_seen_at also counts server heartbeats; these record actual syncs and exit use.
+    last_sync_at INTEGER,
+    last_proxy_at INTEGER,
+    paused INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 CREATE INDEX devices_by_user ON devices(user_id);
 CREATE UNIQUE INDEX device_tokens ON devices(token_digest) WHERE token_digest IS NOT NULL;
@@ -47,6 +51,9 @@ CREATE TABLE applications (
 ) STRICT;
 CREATE INDEX applications_by_user ON applications(user_id, submitted_at DESC, id DESC);
 CREATE INDEX applications_by_expiry ON applications(expires_at) WHERE invalidated_at IS NULL;
+-- Console pages order by row id, the exit's policy by submission time.
+CREATE INDEX applications_by_owner_id ON applications(user_id, id DESC);
+CREATE INDEX applications_by_submission ON applications(submitted_at);
 
 CREATE TRIGGER policy_submitted AFTER INSERT ON applications
 BEGIN

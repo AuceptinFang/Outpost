@@ -59,26 +59,17 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn retiring_tokens_keeps_browser_sessions_and_paired_devices() -> anyhow::Result<()> {
+    async fn disabling_a_user_ends_sessions_and_unpairs_devices() -> anyhow::Result<()> {
         let pool = SqlitePool::connect("sqlite::memory:").await?;
-        let migrations = sqlx::migrate!();
-        migrations.run_to(3, &pool).await?;
+        sqlx::migrate!().run(&pool).await?;
         sqlx::raw_sql(
             "INSERT INTO users(id,issuer,subject) VALUES (1,'test','alice');
              INSERT INTO console_sessions VALUES (randomblob(32),1,unixepoch()+600);
-             INSERT INTO agent_tokens(digest,user_id,expires_at) VALUES (randomblob(32),1,unixepoch()+600);
              INSERT INTO devices(user_id,public_key,registered_at,token_digest)
              VALUES (1,randomblob(32),unixepoch(),randomblob(32));",
         )
         .execute(&pool)
         .await?;
-        migrations.run(&pool).await?;
-        let retired: bool = sqlx::query_scalar(
-            "SELECT NOT EXISTS (SELECT 1 FROM sqlite_schema WHERE name='agent_tokens')",
-        )
-        .fetch_one(&pool)
-        .await?;
-        assert!(retired);
         let active = "SELECT (SELECT count(*) FROM console_sessions),
                            (SELECT count(*) FROM devices WHERE token_digest IS NOT NULL AND revoked_at IS NULL)";
         assert_eq!(
