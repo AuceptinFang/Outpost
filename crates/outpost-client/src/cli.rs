@@ -220,7 +220,7 @@ fn print_status(s: Status) -> Result<()> {
         "pending" => "等待网页确认",
         "paused" => "已暂停",
         "synced" => "配置已同步",
-        "retrying" => "同步失败，正在重试",
+        "retrying" => "控制台暂时不可用，隧道按已同步的报备继续运行",
         "stopped" => "守护进程已退出",
         "revoked" => "授权已失效，请重新登录",
         _ => "未知",
@@ -284,7 +284,7 @@ fn print_status(s: Status) -> Result<()> {
             println!("报备范围  {}   到期 Unix 时间 {}", r.cidr, r.expires_at)
         }
     }
-    if let Some(err) = s.error {
+    if let Some(err) = s.error.filter(|_| s.state != "retrying") {
         eprintln!("{err}")
     }
     Ok(())

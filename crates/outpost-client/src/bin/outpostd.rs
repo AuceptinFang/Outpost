@@ -67,6 +67,11 @@ impl Device {
     }
 }
 
+/// The console being updated or unreachable is not a revocation. The exit
+/// checks every packet and synced reports expire on their own, so the tunnel
+/// keeps running until the console answers again.
+const CONSOLE_UNAVAILABLE: &str = "控制台暂时不可用";
+
 struct Daemon {
     service: Option<Service>,
     dir: PathBuf,
@@ -253,9 +258,7 @@ impl Daemon {
                 // request a snapshot, even if policy hasn't changed.
                 self.next =
                     NextSync::watch(device, &self.http, HeaderValue::from_static("stale"), None);
-                self.config = None;
-                self.error = Some("策略监听中断，正在重连".into());
-                self.tunnel.stop().await;
+                self.error = Some(CONSOLE_UNAVAILABLE.into());
             }
             WatchResult::Unchanged(version, events) => {
                 self.next = NextSync::watch(device, &self.http, version, Some(events));
@@ -271,9 +274,8 @@ impl Daemon {
     }
     async fn refresh(&mut self, events: Option<Box<Events>>) -> Result<()> {
         if let Err(e) = self.sync(events).await {
-            self.config = None;
-            self.tunnel.stop().await;
-            self.error = Some("服务端不可用，5 秒后重试".into());
+            // Only a definite answer (401/403, handled in sync) removes access.
+            self.error = Some(CONSOLE_UNAVAILABLE.into());
             self.next = NextSync::after(5);
             return Err(e);
         }
@@ -505,6 +507,83 @@ mod tests {
         ] {
             assert!(origin(url).is_err());
         }
+    }
+
+    fn console_device(server: String) -> Device {
+        Device {
+            operator: None,
+            server,
+            name: "test-device".into(),
+            secret: [1; 32],
+            token: "t".repeat(43),
+            pairing: None,
+            paused: false,
+        }
+    }
+
+    fn synced_config() -> DeviceConfig {
+        DeviceConfig {
+            gateway: None,
+            device_id: 1,
+            tunnel_ip: None,
+            subject: "alice".into(),
+            revision: 1,
+            server_time: now(),
+            scopes: vec![Scope {
+                cidr: "198.51.100.0/24".into(),
+                expires_at: now() + 3600,
+            }],
+        }
+    }
+
+    #[tokio::test]
+    async fn console_outage_keeps_synced_reports() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let mut daemon = Daemon::open(state.path().to_owned(), None)?;
+        // Nothing listens there: the console is down or restarting.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")?.local_addr()?;
+        daemon.device = Some(console_device(format!("http://{closed}")));
+        daemon.config = Some(synced_config());
+        daemon.last_sync = Some(now());
+
+        daemon.on_trigger(WatchResult::Disconnected).await;
+        assert!(daemon.config.is_some());
+        assert!(daemon.refresh(None).await.is_err());
+        let status = daemon.status();
+        assert_eq!(status.state, "retrying");
+        assert_eq!(status.error.as_deref(), Some(CONSOLE_UNAVAILABLE));
+        assert_eq!(status.config.map(|c| c.scopes.len()), Some(1));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn revoked_device_drops_synced_reports() -> Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        let console = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await?;
+            stream
+                .write_all(
+                    b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await?;
+            Ok::<_, std::io::Error>(())
+        });
+        let state = tempfile::tempdir()?;
+        let mut daemon = Daemon::open(state.path().to_owned(), None)?;
+        let device = console_device(format!("http://{address}"));
+        save(state.path(), STATE, &device)?;
+        daemon.device = Some(device);
+        daemon.config = Some(synced_config());
+        daemon.refresh(None).await?;
+        assert!(!state.path().join(STATE).exists());
+        console.await??;
+        assert!(daemon.config.is_none());
+        assert_eq!(daemon.status().state, "revoked");
+        Ok(())
     }
 
     #[cfg(unix)]
