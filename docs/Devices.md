@@ -24,7 +24,9 @@ curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/inst
 
 升级只升不降。新版本的安装包必须与该发行版 `SHA256SUMS` 中的校验值一致，新 `outpost-client --version` 必须报出发行版的版本号，满足后才会替换 `outpost-client` 与 `outpostd` 并重启服务，期间隧道会短暂中断。任何一步失败都保留原程序。设备身份不受影响，无需重新配对。
 
-v0.1.0 没有 `update` 命令。先执行 `outpost-client down`，用下面的卸载命令注销服务，保留身份，再重新运行安装命令。请使用原操作账号。
+Windows 旧服务如果只有 `--service` 参数，原地升级后会保留设备身份，仅允许管理员和 SYSTEM 操作。请在管理员 PowerShell 中运行客户端命令。若要绑定安装账号并允许该账号在普通终端操作，请先执行 `outpost-client logout`，再注销服务、重新安装并配对。
+
+v0.1.0 没有 `update` 命令。Windows 请按上面的步骤退出后重装。Linux 和 macOS 先执行 `outpost-client down`，用下面的卸载命令注销服务，保留身份，再用原操作账号重新运行安装命令。
 
 彻底退出账号时，先在联网状态下执行 `outpost-client logout`，确认成功后再注销服务。卸载命令保留程序文件，便于重装。
 
@@ -60,9 +62,11 @@ Server 提供浏览器登录、设备管理和配置。只有启用 [OIDC](OIDC.
 | --- | --- | --- |
 | Linux | systemd 的 `outpostd.service`，使用动态服务账号，能力限制为 `CAP_NET_ADMIN` | `/run/outpostd/control.sock`，按连接方的 UID 检查 |
 | macOS | launchd 的 `org.outpost.outpostd`，系统级 LaunchDaemon | `/var/run/outpostd/control.sock`，按连接方的 UID 检查 |
-| Windows | Windows 服务 `outpostd`，由系统服务管理器启动 | 本机命名管道 `\\.\pipe\outpostd`，按 SDDL 授权交互登录用户（`IU`）与管理员，CLI 核对服务进程 ID |
+| Windows | Windows 服务 `outpostd`，由系统服务管理器启动 | 本机命名管道 `\\.\pipe\outpostd` 仅授权 SYSTEM、管理员和已配置的操作账号 SID，CLI 核对服务进程 ID |
 
-管理员先将两个程序放入同一受保护目录。Unix 上，`outpostd` 和各级父目录应由 root 持有，组和其他用户不可写。Windows 上使用 Program Files 下的安装目录，并将官方 `wintun.dll` 放在 `outpostd.exe` 同目录。注册命令无需参数，直接使用已安装的程序路径，不复制开发目录中的文件；Unix 下通过 `sudo` 安装时会自动授权当前调用用户（`SUDO_UID`），Windows 下允许交互登录用户与管理员操作。
+管理员先将两个程序放入同一受保护目录。Unix 上，`outpostd` 和各级父目录应由 root 持有，组和其他用户不可写。Windows 上使用 Program Files 下的安装目录，并将官方 `wintun.dll` 放在 `outpostd.exe` 同目录。注册命令无需参数，直接使用已安装的程序路径，不复制开发目录中的文件。
+
+Unix 下通过 `sudo` 安装时会自动授权当前调用用户（`SUDO_UID`）。Windows 绑定运行 `outpost-client install` 的账号 SID。如果在提权时输入其他管理员的凭据，授权会授予该管理员账号。
 
 ```sh
 sudo /usr/local/bin/outpost-client install
