@@ -4,6 +4,7 @@ use boringtun::{
     noise::{Tunn, TunnResult},
     x25519::{PublicKey, StaticSecret},
 };
+use outpost_audit::policy::{GatewayPolicy, Scope};
 use outpost_gateway::{
     policy::PolicySnapshot,
     router::{GatewayEngine, RouterAction},
@@ -143,7 +144,14 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
         .unwrap();
 
     let mut gateway = GatewayEngine::new(gw_secret);
-    gateway.sync_policy(PolicySnapshot::load(&mut db).await.unwrap());
+    // Merge deltas into the master snapshot before reconciling peers, as the
+    // policy worker does. One engine owns all devices in this test.
+    let mut master = PolicySnapshot::load(&mut db).await.unwrap();
+    gateway.sync_policy(master.clone());
+    let mut install = |gateway: &mut GatewayEngine, scope, delta| {
+        master.replace(scope, delta);
+        gateway.sync_policy(master.clone());
+    };
     assert_eq!(gateway.peer_count(), 1);
 
     let client_addr: SocketAddr = "192.0.2.50:54321".parse().unwrap();
@@ -253,10 +261,9 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
 
     // A user replacement changes both directions on the next packet without
     // tearing down the existing tunnel or affecting unrelated scopes.
-    use outpost_audit::policy::{GatewayPolicy, Scope};
     let reply_upper = build_ipv4_udp(allowed_upper, client_ip, b"reply");
     assert!(gateway.handle_tun(&reply_upper, after_narrow).is_some());
-    gateway.apply_policy(Scope::User(2), PolicySnapshot::default());
+    install(&mut gateway, Scope::User(2), PolicySnapshot::default());
     assert!(gateway.handle_tun(&reply_upper, after_narrow).is_some());
     sqlx::query("UPDATE applications SET invalidated_at=? WHERE id=10")
         .bind(now)
@@ -265,7 +272,7 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
         .unwrap();
     let scope = Scope::User(1);
     let update = GatewayPolicy::load_scope(&mut db, scope).await.unwrap();
-    gateway.apply_policy(scope, PolicySnapshot::from_policy(update));
+    install(&mut gateway, scope, PolicySnapshot::from_policy(update));
     assert_eq!(gateway.peer_count(), 1);
     assert!(gateway.handle_tun(&reply_upper, after_narrow).is_none());
     let TunnResult::WriteToNetwork(packet) = client.encapsulate(&upper_pkt, &mut buf) else {
@@ -285,7 +292,7 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
         .unwrap();
     let scope = Scope::Device(1);
     let update = GatewayPolicy::load_scope(&mut db, scope).await.unwrap();
-    gateway.apply_policy(scope, PolicySnapshot::from_policy(update));
+    install(&mut gateway, scope, PolicySnapshot::from_policy(update));
     assert_eq!(gateway.peer_count(), 0);
 
     let TunnResult::WriteToNetwork(enc_after_revoke) = client.encapsulate(&outbound, &mut buf)
