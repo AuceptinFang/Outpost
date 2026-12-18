@@ -166,8 +166,13 @@ async fn run(mut source: PolicySource, tx: &mpsc::Sender<Update>) -> Result<()> 
                         .fetch_one(&mut *db)
                         .await?;
                     if previous != Some(version) {
-                        install(tx, &mut master, Scope::Full, PolicySnapshot::load(db).await?)
-                            .await?;
+                        install(
+                            tx,
+                            &mut master,
+                            Scope::Full,
+                            PolicySnapshot::load(db).await?,
+                        )
+                        .await?;
                         previous = Some(version);
                     }
                     Ok::<_, anyhow::Error>(())

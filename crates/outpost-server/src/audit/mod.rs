@@ -32,7 +32,12 @@ pub fn start(
 ) -> anyhow::Result<Targets> {
     let targets = delivery::start(pool)?;
     #[cfg(unix)]
-    ingest::listen(pool.clone(), db.with_extension("audit.sock"), targets, changes)?;
+    ingest::listen(
+        pool.clone(),
+        db.with_extension("audit.sock"),
+        targets,
+        changes,
+    )?;
     let pool = pool.clone();
     tokio::spawn(async move {
         loop {

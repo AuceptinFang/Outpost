@@ -416,7 +416,15 @@ async fn update_settings(
             .await?;
     }
     if gateway_changed {
-        return finish(tx, changes, Change::Settings, actor, "settings", s.revision + 1).await;
+        return finish(
+            tx,
+            changes,
+            Change::Settings,
+            actor,
+            "settings",
+            s.revision + 1,
+        )
+        .await;
     }
     sqlx::query("INSERT INTO console_events(actor_id,action,object_id) VALUES(?,?,?)")
         .bind(actor)

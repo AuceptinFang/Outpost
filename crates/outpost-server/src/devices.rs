@@ -111,7 +111,15 @@ async fn register_request(
     headers: HeaderMap,
     registration: Json<Registration>,
 ) -> Api<Json<Pairing>> {
-    register(changes, pool, Some(auth), registration, &admission, &headers).await
+    register(
+        changes,
+        pool,
+        Some(auth),
+        registration,
+        &admission,
+        &headers,
+    )
+    .await
 }
 
 async fn register(
