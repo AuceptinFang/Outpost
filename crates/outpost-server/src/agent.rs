@@ -1,8 +1,6 @@
-//! Tokens for agents. A signed-in user issues one from the browser and pastes it
-//! into an agent's prompt. It acts as that user, but only on route rules: it can
-//! read the snapshot, add rules and revoke them. An administrator's token may
-//! also change the settings, so an agent can finish a deployment; it still
-//! cannot manage users, devices or tokens.
+//! Agent tokens can read the console and revoke the owner's rules. Administrator
+//! tokens can also change settings. Only interactive sessions may accept the
+//! agreement and submit an application, including for previously issued tokens.
 use crate::{
     auth::{Viewer, digest},
     console::{Api, Error},
@@ -37,7 +35,7 @@ pub fn allowed(method: &Method, path: &str, admin: bool) -> bool {
         .is_some_and(|id| !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit()));
     match *method {
         Method::GET => path == "/api/v1/console",
-        Method::POST => path == "/api/v1/applications" || revoke,
+        Method::POST => revoke,
         Method::PUT => admin && path == "/api/v1/settings",
         _ => false,
     }
@@ -106,12 +104,12 @@ mod tests {
         for admin in [false, true] {
             for (method, path) in [
                 (Method::GET, "/api/v1/console"),
-                (Method::POST, "/api/v1/applications"),
                 (Method::POST, "/api/v1/applications/12/revoke"),
             ] {
                 assert!(allowed(&method, path, admin), "{method} {path}");
             }
             for (method, path) in [
+                (Method::POST, "/api/v1/applications"),
                 (Method::PUT, "/api/v1/users/2/status"),
                 (Method::POST, "/api/v1/agent-tokens"),
                 (Method::POST, "/api/v1/agent-tokens/revoke"),

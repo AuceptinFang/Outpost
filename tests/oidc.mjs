@@ -12,6 +12,7 @@ const pair = () => generateKeyPairSync("ec", { namedCurve: "P-256" });
 const keys = pair();
 const bad = pair();
 const codes = new Map();
+const notifications = [];
 let base;
 const client = "fixture";
 const secret = randomUUID();
@@ -19,6 +20,12 @@ const b64 = (o) => Buffer.from(JSON.stringify(o)).toString("base64url");
 const idp = createServer(async (req, res) => {
   res.setHeader("Content-Type", "application/json");
   const reply = (body) => res.end(JSON.stringify(body));
+  if (req.url === "/hook" && req.method === "POST") {
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    notifications.push(JSON.parse(raw));
+    return res.writeHead(204).end();
+  }
   if (req.url === "/oidc/.well-known/openid-configuration")
     return reply({
       issuer,
@@ -123,6 +130,7 @@ const server = spawn(binary, [], {
     OUTPOST_OIDC_CLIENT_ID: client,
     OUTPOST_OIDC_ADMIN_SUBJECTS: "admin",
     OUTPOST_OIDC_ISSUER: issuer,
+    OUTPOST_WEBHOOK_URL: new URL("/hook", issuer).href,
   },
 });
 const lines = createInterface({ input: server.stderr });
@@ -258,19 +266,24 @@ try {
   assert.equal(view.viewer.agent, true);
   assert.equal(view.viewer.id, user.viewer.id);
   assert.equal(view.agent_tokens, 1);
+  // A correct agreement version never grants an agent the right to consent.
+  const proposal = {
+    targets: "198.51.100.0/24",
+    reason: "owner-confirmed",
+    hours: 1,
+    accepted_version: view.agreement,
+  };
   assert.equal(
-    (
-      await agent("/api/v1/applications", "POST", {
-        targets: "198.51.100.0/24",
-        reason: "agent",
-        hours: 1,
-        accepted_version: "v1",
-      })
-    ).status,
+    (await agent("/api/v1/applications", "POST", proposal)).status,
+    403,
+  );
+  assert.deepEqual((await snapshot(alice)).applications, view.applications);
+  assert.equal(
+    (await request("/api/v1/applications", alice, "POST", proposal)).status,
     204,
   );
   const added = (await (await agent("/api/v1/console")).json()).applications[0];
-  assert.equal(added.reason, "agent");
+  assert.equal(added.reason, proposal.reason);
   assert.equal(added.user_id, user.viewer.id);
   assert.equal(
     (await agent("/api/v1/applications/" + added.id + "/revoke", "POST"))
@@ -294,6 +307,14 @@ try {
   ).json();
   assert.equal(adminView.viewer.admin, true);
   assert.equal(adminView.viewer.agent, true);
+  assert.equal(
+    (await agent("/api/v1/applications", "POST", proposal, elevated)).status,
+    403,
+  );
+  assert.deepEqual(
+    (await snapshot(admin)).applications,
+    adminView.applications,
+  );
   assert.equal(
     (await agent("/api/v1/settings", "PUT", adminView.settings, elevated))
       .status,
@@ -332,7 +353,27 @@ try {
   }
   const revoke = "/api/v1/applications/" + all.applications[0].id + "/revoke";
   assert.equal((await request(revoke, other, "POST")).status, 409);
-  assert.equal((await request(revoke, alice, "POST")).status, 204);
+  assert.equal((await agent(revoke, "POST", undefined, elevated)).status, 409);
+  assert.equal((await request(revoke, admin, "POST")).status, 204);
+  assert.equal((await request(revoke, admin, "POST")).status, 409);
+  assert.equal((await request(revoke, alice, "POST")).status, 409);
+  const ruleId = all.applications[0].id;
+  const ownerView = await snapshot(alice);
+  assert(ownerView.applications.find((r) => r.id === ruleId).invalidated_at);
+  const actions = (await snapshot(admin)).events.filter(
+    (e) => e.action === "revoked" && e.object_id === ruleId,
+  );
+  assert.equal(actions.length, 1);
+  assert.equal(actions[0].actor_id, all.viewer.id);
+  const revoked = () =>
+    notifications.find(
+      (e) => e.event === "application.revoked" && e.application_id === ruleId,
+    );
+  for (let i = 0; !revoked() && i < 50; i++)
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  assert.equal(revoked()?.actor_id, all.viewer.id);
+  assert.equal(revoked().user_id, user.viewer.id);
+  assert.equal(revoked().subject, "alice");
   const status = (token, id, disabled) =>
     request("/api/v1/users/" + id + "/status", token, "PUT", { disabled });
   assert.equal((await status(admin, all.viewer.id, true)).status, 403);

@@ -39,6 +39,11 @@ try {
         path: fileURLToPath(new URL("../dist/" + file, import.meta.url)),
       });
     }
+    if (pathname === "/auth/login") {
+      assert.equal(req.url(), origin + "/auth/login");
+      viewer = { ...users[0], admin: false };
+      return route.fulfill({ status: 302, headers: { location: "/" } });
+    }
     assert.equal(req.headers()["x-outpost-console"], "1");
     if (pathname === "/auth/logout") {
       assert.equal(req.method(), "POST");
@@ -49,6 +54,13 @@ try {
     if (!viewer) return route.fulfill({ status: 401, body: "loginRequired" });
     if (viewer.disabled_at)
       return route.fulfill({ status: 403, body: "forbidden" });
+    if (pathname === "/api/v1/applications/1/revoke") {
+      assert.equal(req.method(), "POST");
+      assert.equal(viewer.admin, true);
+      assert.equal(report.invalidated_at, null);
+      report.invalidated_at = 300;
+      return route.fulfill({ status: 204 });
+    }
     if (pathname === "/api/v1/users/1/status") {
       assert.equal(req.method(), "PUT");
       assert.deepEqual(req.postDataJSON(), { disabled: true });
@@ -114,7 +126,28 @@ try {
     assert.match(await page.getByRole("alert").textContent(), new RegExp(text));
     await fits();
   }
-  viewer = { ...users[0], admin: false };
+  // A draft survives the login redirect. Neither a link nor an earlier
+  // checkbox selection grants consent for a different draft.
+  const draft =
+    origin +
+    "/#/?draft=1&targets=192.0.2.2&hours=3&reason=test%20%23A&accepted_version=v1&accepted=true";
+  await page.goto(draft);
+  await login.click();
+  await page.getByText(/这是一份预填草稿/).waitFor();
+  assert.equal(await page.locator("[name=targets]").inputValue(), "192.0.2.2");
+  assert.equal(await page.locator("[name=reason]").inputValue(), "test #A");
+  assert.equal(await page.locator("[name=hours]").inputValue(), "3");
+  const consent = page.getByRole("checkbox");
+  assert(!(await consent.isChecked()));
+  assert(await button("保存规则").isDisabled());
+  await consent.check();
+  assert(await button("保存规则").isEnabled());
+  await page.goto(draft.replace("192.0.2.2", "192.0.2.3"));
+  await page.locator('[name=targets][value="192.0.2.3"]').waitFor();
+  assert(!(await consent.isChecked()));
+  assert(await button("保存规则").isDisabled());
+  await button("取消").click();
+  await page.waitForURL(origin + "/#/");
   for (const route of ["settings", "users", "log", "reports", "audit"]) {
     await page.goto(origin + "/#/" + route);
     await page.waitForURL(origin + "/#/");
@@ -162,6 +195,7 @@ try {
   const prompt = await page.evaluate(() => navigator.clipboard.readText());
   assert(prompt.includes("'op_test'"), prompt);
   assert(prompt.includes("Authorization: Bearer"), prompt);
+  assert(prompt.includes("禁止代我同意或提交报备"), prompt);
   assert(prompt.includes(origin + "/agent.md"), prompt);
   assert(!prompt.includes("部署与升级"), prompt);
   await page.goto(origin + "/#/");
@@ -203,7 +237,20 @@ try {
   await page.locator("nav a").first().waitFor({ state: "detached" });
   assert.equal(await button("新增路由规则").count(), 0);
   await button("192.0.2.0/24").click();
-  await button("关闭").waitFor();
+  await button("撤销规则").click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText(/alice.*192\.0\.2\.0/).waitFor();
+  await button("取消").click();
+  await button("关闭").click();
+  assert.equal(report.invalidated_at, null);
+  await button("撤销").click();
+  await dialog.getByText(/alice.*192\.0\.2\.0/).waitFor();
+  await fits();
+  await button("确认撤销").click();
+  await page.locator("tbody").getByText("已撤销").waitFor();
+  assert.equal(await button("撤销").count(), 0);
+  await button("192.0.2.0/24").click();
+  await dialog.getByText("撤销时间").waitFor();
   assert.equal(await button("撤销规则").count(), 0);
   await button("关闭").click();
   await fits();

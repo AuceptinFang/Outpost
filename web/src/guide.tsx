@@ -117,8 +117,8 @@ export function Guide({ data }: { data: Snapshot }) {
             <a className="text-primary hover:underline" href="/agent.md">
               给 agent 的说明
             </a>
-            ，在本机调用接口查看、新增和撤销路由规则，
-            {viewer.admin && "部署和升级服务端，"}操作前先问你。
+            ，在本机查看或撤销规则。新增时由你打开预填链接、勾选协议并保存。
+            {viewer.admin && "部署或升级服务端前会先问你。"}
           </p>
         ) : (
           <>
@@ -129,7 +129,7 @@ export function Guide({ data }: { data: Snapshot }) {
             </p>
             <ul className="list-disc space-y-1 pl-5">
               <li>查看你的路由规则和设备</li>
-              <li>新增路由规则，保存前先问你</li>
+              <li>生成预填链接，由你在网页核对规则、勾选协议并保存</li>
               <li>撤销你的路由规则，撤销前先问你</li>
               {viewer.admin && (
                 <>

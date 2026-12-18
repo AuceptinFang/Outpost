@@ -505,7 +505,7 @@ async fn submit(
                 .await?;
         }
     }
-    crate::audit::report(&mut tx, targets, id, "submitted").await?;
+    crate::audit::report(&mut tx, targets, id, actor, "submitted").await?;
     let status = finish(tx, actor, "submitted", id).await?;
     let _ = changes.send(Change::User(actor));
     Ok(status)
@@ -547,14 +547,21 @@ async fn revoke(
 ) -> Api<StatusCode> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
-    let result=sqlx::query("UPDATE applications SET invalidated_at=unixepoch() WHERE id=? AND user_id=? AND invalidated_at IS NULL AND expires_at>unixepoch()")
-        .bind(id).bind(actor).execute(&mut *tx).await?;
-    if result.rows_affected() != 1 {
-        return Err(Error(StatusCode::CONFLICT, "stale"));
-    }
-    crate::audit::report(&mut tx, targets, id, "revoked").await?;
+    // Issued agent tokens retain their original owner-only revocation scope.
+    let owner: i64 = sqlx::query_scalar(
+        "UPDATE applications SET invalidated_at=unixepoch()
+         WHERE id=? AND (user_id=? OR ?) AND invalidated_at IS NULL AND expires_at>unixepoch()
+         RETURNING user_id",
+    )
+    .bind(id)
+    .bind(actor)
+    .bind(viewer.admin && !viewer.agent)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error(StatusCode::CONFLICT, "stale"))?;
+    crate::audit::report(&mut tx, targets, id, actor, "revoked").await?;
     let status = finish(tx, actor, "revoked", id).await?;
-    let _ = changes.send(Change::User(actor));
+    let _ = changes.send(Change::User(owner));
     Ok(status)
 }
 

@@ -194,12 +194,13 @@ export async function testDevices({
       ["192.0.2.0/25", "192.0.2.128/25"],
     );
     const latest = (await snapshot(alice)).applications[0];
+    // A moderator action must wake Alice's existing stream, not the admin's.
     const revokedAt = performance.now();
     assert.equal(
       (
         await request(
           "/api/v1/applications/" + latest.id + "/revoke",
-          alice,
+          admin,
           "POST",
         )
       ).status,
@@ -208,7 +209,7 @@ export async function testDevices({
     const updated = await waitFor((s) => s.config?.scopes.length === 1, 2500);
     const revokeMs = performance.now() - revokedAt;
     console.log(
-      `Policy push: submit ${submitMs.toFixed()} ms, revoke ${revokeMs.toFixed()} ms`,
+      `Policy push: submit ${submitMs.toFixed()} ms, admin revoke ${revokeMs.toFixed()} ms`,
     );
     assert.deepEqual(
       updated.config.scopes.map((s) => s.cidr),

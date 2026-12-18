@@ -61,7 +61,13 @@ async fn enqueue(db: &mut SqliteConnection, sink: &str, event: &Value) -> Result
 
 /// Capture the state at submission/revocation in the caller's transaction.
 /// A subsequent revocation cannot change a pending submission's payload.
-pub async fn report(db: &mut SqliteConnection, targets: Targets, id: i64, action: &str) -> Api<()> {
+pub async fn report(
+    db: &mut SqliteConnection,
+    targets: Targets,
+    id: i64,
+    actor_id: i64,
+    action: &str,
+) -> Api<()> {
     if !targets.webhook && !targets.sls {
         return Ok(());
     }
@@ -89,7 +95,7 @@ pub async fn report(db: &mut SqliteConnection, targets: Targets, id: i64, action
     .fetch_all(&mut *db)
     .await?;
     let event = json!({"event_id":format!("application-{id}-{action}"),"event":format!("application.{action}"),
-        "occurred_at":invalidated_at.unwrap_or(submitted_at),"application_id":id,"user_id":user_id,
+        "occurred_at":invalidated_at.unwrap_or(submitted_at),"application_id":id,"user_id":user_id,"actor_id":actor_id,
         "subject":subject,"reason":reason,"targets":blocks,"hosts":hosts,"agreement_version":agreement,
         "submitted_at":submitted_at,"expires_at":expires_at,"invalidated_at":invalidated_at});
     if targets.webhook {

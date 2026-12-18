@@ -4,10 +4,19 @@ Outpost 是网络访问的登记和审计控制台：用户登记要访问的公
 
 ## 必须遵守
 
-1. 保存规则前，把目标、用途、时长列给用户，用户确认后再保存。`accepted_version` 表示用户本人同意访问被记录，只在用户确认后填写。
-2. 保存被拒绝时，把错误码对应的原因告诉用户，由用户决定怎么改。
-3. 撤销规则前先问用户。
-4. 只调用本说明里的接口和命令。
+1. 新增规则时只生成预填链接。必须由用户本人在网页核对、勾选协议并保存。即使用户在聊天中表示同意，也不要代填同意字段、点击同意或调用提交接口。
+2. 撤销前先问用户。口令只能撤销所属账号本人的规则，管理员代撤他人规则须在网页「全部规则」操作。
+3. 只调用本说明里的接口和命令。
+
+## 生成预填链接
+
+把目标、用途和小时数列给用户，再给出可点击链接。用 URLSearchParams 等工具对字段编码，格式如下。
+
+```text
+$BASE/#/?draft=1&targets=192.0.2.0%2F24&reason=Ticket%20%231234&hours=4
+```
+
+只填 `targets`、`reason`、`hours`。链接可能留在聊天和浏览器历史中，不要放口令或机密内容。用途敏感时省略 `reason`，让用户自行填写。生成链接不代表规则已生效。
 
 ## 接口
 
@@ -17,8 +26,6 @@ Outpost 是网络访问的登记和审计控制台：用户登记要访问的公
 H='X-Outpost-Console: 1'
 T="Authorization: Bearer $(cat ~/.outpost/token)"
 curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" "$BASE/api/v1/console"
-curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -H 'Content-Type: application/json' -X POST "$BASE/api/v1/applications" \
-  -d '{"targets": "192.0.2.0/24, 203.0.113.5, example.com", "reason": "工单 #1234 的网站访问", "hours": 4, "accepted_version": "v1"}'
 curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -X POST "$BASE/api/v1/applications/<id>/revoke"
 ```
 
@@ -26,7 +33,7 @@ curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -X POST "$BASE/api/v1/application
 
 最后一行是 HTTP 状态码。写操作成功返回 204，失败时响应体是错误码。时间都是 Unix 秒。
 
-- 快照：`now`、`agreement`（填进 `accepted_version`）、`settings.max_hours`、`applications[]`（`id`、`targets`、`hosts`、`reason` 即用途、`expires_at`、`invalidated_at`）。`invalidated_at` 非空为已撤销，`expires_at <= now` 为已过期，其余有效。
+- 快照：`now`、`settings.max_hours`、`applications[]`（`id`、`targets`、`hosts`、`reason` 即用途、`expires_at`、`invalidated_at`）。`invalidated_at` 非空为已撤销，`expires_at <= now` 为已过期，其余有效。
 - `targets`：逗号分隔的公网 IPv4 网段（/24 至 /32，写起始地址）、IPv4 地址或域名。域名保存时解析一次，只保留 IPv4 地址。
 - `reason` 1 至 500 字，`hours` 1 至 `max_hours`。规则保存后不能修改，可以撤销后重新添加。
 
@@ -36,9 +43,8 @@ curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -X POST "$BASE/api/v1/application
 | `unresolvedHost`                | 域名没有 IPv4 地址，或解析超时                                       |
 | `privateHost`                   | 域名解析到了非公网地址                                               |
 | `invalidReason`、`invalidHours` | 用途或时长超出范围                                                   |
-| `agreementRequired`             | `accepted_version` 与 `agreement` 不一致                             |
 | `stale`                         | 记录已变，重新读快照                                                 |
-| `forbidden`                     | 缺少请求头，或口令不能调用这个接口                                   |
+| `forbidden`                     | 缺少请求头，或口令不能调用这个接口（包括提交报备）                                   |
 | `tokenInvalid`                  | 口令无效或已过期，请用户重新复制提示词                               |
 | `loginRequired`                 | 服务启用了登录，请求没有带口令                                       |
 | `invalidGateway`                | 出口地址或公钥格式不对，或只填了其中一项                             |

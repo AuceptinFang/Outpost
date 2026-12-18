@@ -179,6 +179,23 @@ function pairCodeFromHash(): string | null {
   return /^[0-9A-F]{12}$/.test(normalized) ? normalized : null;
 }
 
+// Keep the draft in this tab through the OIDC round trip. Never send its
+// contents to the identity provider or use the draft as a redirect URL.
+const pendingDraft = "outpost.pendingDraft";
+function rememberDraft() {
+  const hash = window.location.hash;
+  sessionStorage.removeItem(pendingDraft);
+  if (!hash.startsWith("#/?")) return;
+  const params = new URLSearchParams(hash.slice(3));
+  if (params.get("draft") !== "1") return;
+  const fields = new URLSearchParams({ draft: "1" });
+  for (const key of ["targets", "reason", "hours"]) {
+    const value = params.get(key);
+    if (value !== null) fields.set(key, value);
+  }
+  sessionStorage.setItem(pendingDraft, fields.toString());
+}
+
 function Login({ signedOut }: SignedOut) {
   const reason =
     signedOut === "login"
@@ -218,7 +235,9 @@ function Login({ signedOut }: SignedOut) {
             </p>
           )}
           <Button asChild>
-            <a href={loginHref}>使用统一身份认证登录</a>
+            <a href={loginHref} onClick={rememberDraft}>
+              使用统一身份认证登录
+            </a>
           </Button>
         </CardContent>
       </Card>
@@ -286,6 +305,13 @@ function Console({
 }) {
   const { pathname } = useLocation();
   const { viewer } = data;
+  useEffect(() => {
+    const draft = sessionStorage.getItem(pendingDraft);
+    sessionStorage.removeItem(pendingDraft);
+    if (draft && (!window.location.hash || window.location.hash === "#/")) {
+      window.location.replace("#/?" + draft);
+    }
+  }, []);
   const [showIdentity, setShowIdentity] = useState(false);
   const [creating, setCreating] = useState(false);
   const [dark, toggleDark] = useDarkMode();

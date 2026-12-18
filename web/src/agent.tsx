@@ -8,9 +8,7 @@ import { issueAgentToken } from "./api";
 const quote = (value: string) => `'${value.replace(/'/g, `'\\''`)}'`;
 
 export function agentPrompt(origin: string, token?: string, admin = false) {
-  const intro = admin
-    ? `请帮我管理 Outpost：登记路由规则（要访问的公网目标、用途和有效期），以及部署、升级服务端（控制台和出口服务）。用 curl 调接口，不需要打开网页。`
-    : `请帮我管理 Outpost 上的路由规则（登记要访问的公网目标、用途和有效期），用 curl 调接口，不需要打开网页。`;
+  const intro = `请帮我管理 Outpost 路由规则${admin ? "，以及部署、升级服务端" : ""}。新增时只生成预填链接，由我本人在网页核对、勾选协议并提交。禁止代我同意或提交报备。`;
   const guide = `阅读说明，严格遵守其中「必须遵守」的规则${admin ? "，部署和升级按「部署与升级」一节做" : ""}：
    curl -fsSL ${quote(origin + "/agent.md")}`;
   const done = `完成后调用 GET $BASE/api/v1/console，简要告诉我当前有效的路由规则，然后等我的指示。`;
@@ -22,8 +20,8 @@ export function agentPrompt(origin: string, token?: string, admin = false) {
 
 ${done}`;
   const scope = admin
-    ? "能查看、新增和撤销路由规则，并修改控制台设置"
-    : "只能查看、新增和撤销我的路由规则";
+    ? "能查看全部规则、撤销我自己的规则，并修改控制台设置"
+    : "只能查看和撤销我自己的路由规则";
   return `${intro}
 
 1. 保存我的访问口令（只用于这个服务，不要转发，也不要写进代码仓库或其他文件）：
@@ -89,7 +87,7 @@ export function CopyPrompt({
       variant="outline"
       size="sm"
       className={className}
-      title={`粘贴给 Claude Code 等 agent，它就能替你查询、新增和撤销路由规则${
+      title={`粘贴给 Claude Code 等 agent，它就能查询规则、生成预填链接和撤销你自己的规则${
         admin ? "，部署和升级服务端" : ""
       }。${
         local ? "本机模式的接口不需要凭证" : "提示词里带有 8 小时内有效的口令"

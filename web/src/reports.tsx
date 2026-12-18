@@ -60,9 +60,16 @@ export function Reports({
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const [search, setSearch] = useState("");
-  const [detail, setDetail] = useState<number>();
+  const [detail, setDetail] = useState<{ id: number; revoke?: boolean }>();
   const [saved, setSaved] = useState(false);
-  const creating = !!closeForm;
+  // A link can only prefill the three editable fields. Consent is always
+  // local to this form and is reset when a different link is opened.
+  const draft = !history && params.get("draft") === "1" ? params : null;
+  const creating = !!closeForm || !!draft;
+  const dismiss = () => {
+    closeForm?.();
+    if (draft) setParams({}, { replace: true });
+  };
   useEffect(() => {
     if (creating) setSaved(false);
     if (!saved) return;
@@ -97,8 +104,9 @@ export function Reports({
     { label: "用途", className: "hide-sm" },
     { label: "到期时间" },
     { label: "状态" },
+    ...(owners ? [{ label: "操作" }] : []),
   ];
-  const selected = applications.find((r) => r.id === detail);
+  const selected = applications.find((r) => r.id === detail?.id);
   return (
     <>
       {saved && (
@@ -176,7 +184,7 @@ export function Reports({
                       <TableCell className="max-w-64 truncate">
                         <button
                           className="text-primary font-mono hover:underline"
-                          onClick={() => setDetail(r.id)}
+                          onClick={() => setDetail({ id: r.id })}
                         >
                           {items[0] ?? "#" + r.id}
                         </button>
@@ -198,6 +206,23 @@ export function Reports({
                       <TableCell>
                         <Status state={state} />
                       </TableCell>
+                      {owners && (
+                        <TableCell>
+                          {state === "valid" ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                setDetail({ id: r.id, revoke: true })
+                              }
+                            >
+                              撤销
+                            </Button>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                      )}
                     </>
                   );
                 }}
@@ -209,16 +234,19 @@ export function Reports({
           <Details
             data={data}
             item={selected}
+            directRevoke={!!detail?.revoke}
             close={() => setDetail(undefined)}
           />
         )}
       </Card>
-      {closeForm && (
+      {creating && (
         <NewRule
+          key={location.search + ":" + data.agreement}
           data={data}
-          close={closeForm}
+          draft={draft}
+          close={dismiss}
           onSaved={() => {
-            closeForm();
+            closeForm?.();
             resetFilters();
             setSaved(true);
           }}
@@ -234,10 +262,12 @@ function Status({ state }: { state: State }) {
 
 function NewRule({
   data,
+  draft,
   close,
   onSaved,
 }: {
   data: Snapshot;
+  draft: URLSearchParams | null;
   close: () => void;
   onSaved: () => void;
 }) {
@@ -265,10 +295,16 @@ function NewRule({
           });
         }}
       >
+        {draft && (
+          <p className="text-sm">
+            这是一份预填草稿，尚未生效。请核对全部目标、用途和有效时长，再决定是否同意并保存。
+          </p>
+        )}
         <label className="field">
           路由目标
           <Input
             name="targets"
+            defaultValue={draft?.get("targets") ?? ""}
             disabled={write.isPending}
             autoFocus
             spellCheck={false}
@@ -286,6 +322,7 @@ function NewRule({
           <textarea
             required
             name="reason"
+            defaultValue={draft?.get("reason") ?? ""}
             disabled={write.isPending}
             rows={3}
             maxLength={500}
@@ -302,7 +339,7 @@ function NewRule({
             disabled={write.isPending}
             min="1"
             max={data.settings.max_hours}
-            defaultValue={data.settings.default_hours}
+            defaultValue={draft?.get("hours") ?? data.settings.default_hours}
             className="w-28"
           />
         </label>
@@ -310,6 +347,7 @@ function NewRule({
           <input
             className="accent-primary mt-1 shrink-0"
             type="checkbox"
+            autoComplete="off"
             required
             checked={accepted}
             disabled={write.isPending}
@@ -339,21 +377,24 @@ function NewRule({
 function Details({
   data,
   item: r,
+  directRevoke,
   close,
 }: {
   data: Snapshot;
   item: Report;
+  directRevoke: boolean;
   close: () => void;
 }) {
   const user = useUser(data);
   const own = data.viewer.local
     ? data.users.some((u) => u.id === r.user_id && u.local)
     : data.viewer.id === r.user_id;
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState(directRevoke);
   const write = useWrite(close);
   const state = status(r, data.now);
   const targets = entries(r);
-  if (confirm && own && state === "valid") {
+  const canRevoke = (own || data.viewer.admin) && state === "valid";
+  if (confirm && canRevoke) {
     const summary =
       targets.length > 1
         ? `「${targets[0]}」等 ${targets.length} 个目标`
@@ -361,9 +402,13 @@ function Details({
     return (
       <Confirm
         title={"撤销路由规则 #" + r.id}
-        description={`将撤销${summary}。`}
+        description={
+          own
+            ? `将撤销${summary}。`
+            : `将撤销用户「${user(r.user_id)}」提交的规则，涉及${summary}。该用户的所有设备都会同步此变更。`
+        }
         action="确认撤销"
-        close={() => setConfirm(false)}
+        close={directRevoke ? close : () => setConfirm(false)}
         pending={write.isPending}
         failure={write.error}
         confirm={() =>
@@ -414,7 +459,7 @@ function Details({
         <Button variant="outline" onClick={close}>
           关闭
         </Button>
-        {own && state === "valid" && (
+        {canRevoke && (
           <Button variant="destructive" onClick={() => setConfirm(true)}>
             撤销规则
           </Button>
