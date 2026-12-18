@@ -5,7 +5,6 @@ export type Settings = {
   max_hours: number;
   default_hours: number;
   audit_minutes: number;
-  sync_seconds: number;
   enrollment_open: boolean;
   gateway_endpoint: string;
   gateway_public_key: string;

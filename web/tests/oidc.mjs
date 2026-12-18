@@ -69,7 +69,6 @@ try {
         settings: {
           max_hours: 24,
           default_hours: 12,
-          sync_seconds: 15,
           enrollment_open: true,
           gateway_endpoint: "",
           gateway_public_key: "",

@@ -1,4 +1,6 @@
 // Called by tests/oidc.mjs with a fresh test database and a local signing service.
+import { once } from "node:events";
+import { createServer, request as forward } from "node:http";
 import { chromium } from "playwright-core";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
@@ -48,6 +50,32 @@ export async function testDevices({
   page.setDefaultTimeout(6000);
   const button = (name) => page.getByRole("button", { name, exact: true });
   const settings = (body) => request("/api/v1/settings", admin, "PUT", body);
+  // Count real daemon requests and allow a controlled disconnect without
+  // adding test hooks to the server or exposing device credentials.
+  let watches = 0;
+  let syncs = 0;
+  let stream;
+  const proxy = createServer((req, res) => {
+    if (req.url === "/api/v1/client/watch") {
+      watches++;
+      stream = res;
+    }
+    if (req.url === "/api/v1/client/sync") syncs++;
+    const upstream = forward(
+      base + req.url,
+      { method: req.method, headers: req.headers },
+      (reply) => {
+        res.writeHead(reply.statusCode, reply.headers);
+        reply.pipe(res);
+      },
+    );
+    upstream.on("error", () => res.destroy());
+    res.on("close", () => upstream.destroy());
+    req.pipe(upstream);
+  });
+  proxy.listen(0, "127.0.0.1");
+  await once(proxy, "listening");
+  const deviceBase = "http://127.0.0.1:" + proxy.address().port;
   try {
     const opts = (await snapshot(admin)).settings;
     const gateway_public_key = Buffer.alloc(32, 7).toString("base64");
@@ -59,12 +87,11 @@ export async function testDevices({
           ...opts,
           gateway_endpoint,
           gateway_public_key,
-          sync_seconds: 5,
         })
       ).status,
       204,
     );
-    const up = await cli("up", "--server", base, "--name", "test-laptop");
+    const up = await cli("up", "--server", deviceBase, "--name", "test-laptop");
     assert.equal(up.state, "pending");
     assert(!("token" in up || "secret" in up));
     assert.equal((await cli("sync")).state, "pending");
@@ -102,7 +129,7 @@ export async function testDevices({
       endpoint: gateway_endpoint,
       public_key: gateway_public_key,
     });
-    assert.equal(device.sync_seconds, 5);
+    assert(!("sync_seconds" in device));
     assert.deepEqual(
       device.scopes.map((s) => s.cidr),
       ["192.0.2.0/24"],
@@ -120,16 +147,20 @@ export async function testDevices({
     assert.equal((await cli("up")).config.device_id, device.device_id);
     assert.equal((await cli("stop")).state, "stopped");
     await delay(180);
+    const before = watches;
     const resumed = await cli("up");
     assert.equal(resumed.public_key, up.public_key);
     assert.equal(resumed.policy_watch, true);
-    // Cross a full watch renewal and five legacy polling intervals. Only
-    // last_seen_at should advance. No forced sync to keep the device online.
+    // A heartbeat must neither reconnect nor download a new snapshot.
+    const initialSyncs = syncs;
     const seen = (await snapshot(alice)).devices[0].last_seen_at;
     await delay(26500);
     const idle = await cli("status");
     assert.equal(idle.last_sync, resumed.last_sync);
     assert.equal(idle.state, "synced");
+    assert.equal(watches, before + 1);
+    assert.equal(syncs, initialSyncs);
+    assert(stream.headersSent);
     const online = (await snapshot(alice)).devices[0];
     assert(online.online && online.last_seen_at > seen);
     const submittedAt = performance.now();
@@ -171,12 +202,36 @@ export async function testDevices({
       (
         await settings({
           ...(await snapshot(admin)).settings,
-          sync_seconds: 15,
+          gateway_endpoint: "gateway.example:51821",
         })
       ).status,
       204,
     );
-    await waitFor((s) => s.config?.sync_seconds === 15, 2500);
+    await waitFor(
+      (s) => s.config?.gateway?.endpoint === "gateway.example:51821",
+      2500,
+    );
+    assert.equal(watches, before + 1);
+    assert.equal(syncs, initialSyncs + 3);
+    console.log("One SSE connection across idle, submit, revoke and settings");
+    // Commit a settings change in the reconnect gap. The initial SSE
+    // version must trigger a sync even though the notification was missed.
+    stream.destroy();
+    assert.equal(
+      (
+        await settings({
+          ...(await snapshot(admin)).settings,
+          gateway_endpoint,
+        })
+      ).status,
+      204,
+    );
+    await waitFor(
+      (s) => s.config?.gateway?.endpoint === gateway_endpoint,
+      5000,
+    );
+    assert.equal(watches, before + 2);
+    assert.equal(syncs, initialSyncs + 4);
     await page.reload();
     await page.getByText("在线", { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
@@ -244,6 +299,7 @@ export async function testDevices({
     );
   } finally {
     await cli("stop").catch(() => {});
+    proxy.close();
     await browser.close();
   }
 }

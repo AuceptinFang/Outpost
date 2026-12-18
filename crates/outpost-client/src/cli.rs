@@ -244,15 +244,10 @@ fn print_status(s: Status) -> Result<()> {
     }
     if let Some(c) = s.config {
         println!(
-            "设备 #{}  {}   账号 {}   {}",
+            "设备 #{}  {}   账号 {}   策略变更时同步",
             c.device_id,
             s.name.unwrap_or_default(),
             c.subject.escape_debug(),
-            if s.policy_watch {
-                "策略变更时同步".to_owned()
-            } else {
-                format!("每 {} 秒同步", c.sync_seconds)
-            }
         );
         if let Some(gateway) = c.gateway {
             println!("出口地址  {}", gateway.endpoint);

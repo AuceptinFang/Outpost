@@ -53,7 +53,6 @@ pub struct Settings {
     max_hours: u32,
     default_hours: u32,
     pub audit_minutes: u32,
-    sync_seconds: u32,
     enrollment_open: bool,
     gateway_endpoint: String,
     gateway_public_key: String,
@@ -271,7 +270,6 @@ async fn update_settings(
     if !(1..=24).contains(&s.max_hours)
         || !(1..=s.max_hours).contains(&s.default_hours)
         || !(1..=1440).contains(&s.audit_minutes)
-        || !(5..=120).contains(&s.sync_seconds)
     {
         return Err(Error(StatusCode::BAD_REQUEST, "invalidSettings"));
     }
@@ -279,13 +277,12 @@ async fn update_settings(
     let actor = operator(&mut tx, &viewer).await?;
     let changed = sqlx::query(
         "UPDATE console_settings SET max_hours=?, default_hours=?, audit_minutes=?,
-            sync_seconds=?, enrollment_open=?, gateway_endpoint=?, gateway_public_key=?,
+            enrollment_open=?, gateway_endpoint=?, gateway_public_key=?,
             revision=revision+1 WHERE id=1 AND revision=?",
     )
     .bind(s.max_hours)
     .bind(s.default_hours)
     .bind(s.audit_minutes)
-    .bind(s.sync_seconds)
     .bind(s.enrollment_open)
     .bind(s.gateway_endpoint)
     .bind(s.gateway_public_key)
