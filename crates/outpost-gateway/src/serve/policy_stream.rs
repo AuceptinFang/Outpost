@@ -150,8 +150,11 @@ async fn run(mut source: PolicySource, tx: &mpsc::Sender<Update>) -> Result<()> 
                     }
                     Ok::<_, anyhow::Error>(())
                 };
-                if let Err(err) = refresh.await {
+                if let Err(err) = refresh.await
+                    && last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
+                {
                     eprintln!("policy read failed, keeping current policy: {err}");
+                    last_log = Some(std::time::Instant::now());
                 }
                 sleep(Duration::from_millis(100)).await;
             }

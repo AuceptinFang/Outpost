@@ -92,6 +92,7 @@ pub struct ClientTunnel {
     tx_packets: u64,
     rx_packets: u64,
     unanswered_since: Option<Instant>,
+    unanswered: u32,
     last_probe: Option<Instant>,
 }
 
@@ -121,6 +122,7 @@ impl ClientTunnel {
             tx_packets: 0,
             rx_packets: 0,
             unanswered_since: None,
+            unanswered: 0,
             last_probe: None,
         })
     }
@@ -168,7 +170,9 @@ impl ClientTunnel {
             TunnResult::Done => Ok(None),
             TunnResult::WriteToNetwork(pkt) => {
                 self.tx_packets += 1;
+                // A lone last ACK is not a stall; a restarted exit sees retries.
                 self.unanswered_since.get_or_insert_with(Instant::now);
+                self.unanswered += 1;
                 Ok(Some(pkt.to_vec()))
             }
             TunnResult::Err(e) => bail!("WireGuard encapsulate: {e:?}"),
@@ -194,6 +198,7 @@ impl ClientTunnel {
                     {
                         self.rx_packets += 1;
                         self.unanswered_since = None;
+                        self.unanswered = 0;
                         actions.push(ClientAction::SendTun(pkt.to_vec()));
                     }
                     break;
@@ -209,10 +214,14 @@ impl ClientTunnel {
     }
 
     fn tick_timers_at(&mut self, now: Instant) -> Result<Option<Vec<u8>>> {
-        if self.unanswered_since.is_some_and(|t| now >= t + STALL)
+        if self.unanswered >= 2
+            && self.unanswered_since.is_some_and(|t| now >= t + STALL)
             && self.last_probe.is_none_or(|t| now >= t + PROBE_INTERVAL)
         {
+            // Probe again only for traffic sent after this probe.
             self.last_probe = Some(now);
+            self.unanswered_since = None;
+            self.unanswered = 0;
             return self.initiate();
         }
         let mut out = [0u8; MAX_PACKET];
@@ -973,6 +982,11 @@ mod tests {
             .handle_outbound(&allowed_pkt)?
             .expect("sent on the old session");
         let start = Instant::now();
+        // One unanswered packet, such as a final ACK, never probes.
+        assert!(client.tick_timers_at(start + STALL * 3)?.is_none());
+        client
+            .handle_outbound(&allowed_pkt)?
+            .expect("retried on the old session");
         assert!(
             client
                 .tick_timers_at(start + Duration::from_secs(1))?
@@ -984,6 +998,12 @@ mod tests {
         assert!(
             client
                 .tick_timers_at(start + STALL + Duration::from_secs(1))?
+                .is_none()
+        );
+        // Without new traffic an idle tunnel is not probed again.
+        assert!(
+            client
+                .tick_timers_at(start + STALL + PROBE_INTERVAL * 2)?
                 .is_none()
         );
         assert!(matches!(

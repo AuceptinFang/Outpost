@@ -20,6 +20,7 @@ import {
 import {
   QueryClient,
   QueryClientProvider,
+  keepPreviousData,
   useMutation,
   useInfiniteQuery,
 } from "@tanstack/react-query";
@@ -278,10 +279,12 @@ function Console({
   data,
   offline,
   more,
+  loading,
 }: {
   data: Snapshot;
   offline: boolean;
   more: ReactNode;
+  loading: boolean;
 }) {
   const { pathname } = useLocation();
   const { viewer } = data;
@@ -435,13 +438,21 @@ function Console({
             退出失败，请重试。
           </p>
         )}
-        <Routes>
-          {pages.map(({ path, element }) => (
-            <Route key={path} path={path} element={element} />
-          ))}
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Routes>
-        {more}
+        {loading ? (
+          <p className="text-muted-foreground" role="status">
+            正在载入…
+          </p>
+        ) : (
+          <>
+            <Routes>
+              {pages.map(({ path, element }) => (
+                <Route key={path} path={path} element={element} />
+              ))}
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+            {more}
+          </>
+        )}
       </div>
       {showIdentity && (
         <Identity data={data} close={() => setShowIdentity(false)} />
@@ -503,6 +514,8 @@ function App() {
         : last.next?.[section === "mine" ? "applications" : section],
     retry: 1,
     gcTime: 0,
+    // Keep the shell, navigation and open dialogs while another section loads.
+    placeholderData: keepPreviousData,
     refetchInterval: (q) =>
       q.state.data?.pages.some((p) => "signedOut" in p)
         ? false
@@ -563,6 +576,7 @@ function App() {
         )
       }
       offline={query.isError}
+      loading={query.isPlaceholderData}
     />
   );
 }
