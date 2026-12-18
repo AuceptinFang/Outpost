@@ -30,7 +30,7 @@ OUTPOST_SLS_ACCESS_KEY_SECRET_FILE=/run/credentials/outpost-server.service/sls-s
 | `application.revoked` | Webhook、SLS | 手动撤销后的快照，包含撤销时间 |
 | `traffic.delta` | SLS | 每批新增加的双向包数和 IP 字节数 |
 
-报备快照包含 `event_id`、`event`、`occurred_at`、`application_id`、`user_id`、`subject`、`targets`、`hosts`、`reason`、`agreement_version`、`submitted_at`、`expires_at` 和 `invalidated_at`。时间使用 Unix 秒。域名保存在 hosts，实际授权的网段和解析结果保存在 targets。自然过期由 expires_at 表示。
+报备快照包含 `event_id`、`event`、`occurred_at`、`application_id`、`actor_id`、`user_id`、`subject`、`targets`、`hosts`、`reason`、`agreement_version`、`submitted_at`、`expires_at` 和 `invalidated_at`。`actor_id` 是操作人，`user_id` 和 `subject` 始终指提交人。管理员代撤时，这两个用户 ID 不同。时间使用 Unix 秒。域名保存在 hosts，实际授权的网段和解析结果保存在 targets。自然过期由 expires_at 表示。
 
 Webhook 向配置的地址 POST JSON，每个事件一个请求。接收端用 `Idempotency-Key` 去重，返回 2xx 表示成功。建议配置签名密钥。接收端按以下步骤验签。
 
