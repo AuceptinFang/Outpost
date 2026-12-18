@@ -1,6 +1,6 @@
 //! Resident WireGuard gateway daemon (`outpost-gateway serve` & `public-key`).
 //! Opens one TUN interface for the tunnel pool, enforces per-packet policy in
-//! memory using read-only SQLite snapshots, and relies on OS IPv4 forwarding/NAT.
+//! memory using policy snapshots, and relies on OS IPv4 forwarding/NAT.
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boringtun::x25519::{PublicKey, StaticSecret};
@@ -265,8 +265,8 @@ impl PolicySource {
     }
 }
 
-async fn refresh_policy(engine: &mut GatewayEngine, source: &mut PolicySource) -> Result<()> {
-    match source.load().await {
+fn apply_policy(engine: &mut GatewayEngine, update: Result<PolicySnapshot>) -> Result<()> {
+    match update {
         Ok(snapshot) => engine.sync_policy(snapshot),
         Err(err) => {
             // A failed read may hide a revocation. Discard the sessions as well as the rules.
@@ -275,6 +275,101 @@ async fn refresh_policy(engine: &mut GatewayEngine, source: &mut PolicySource) -
         }
     }
     Ok(())
+}
+
+// Bound the age of a snapshot even if the worker stalls outside async I/O.
+const POLICY_MAX_AGE: Duration = Duration::from_secs(2);
+
+struct PolicyUpdate {
+    started: time::Instant,
+    snapshot: Result<PolicySnapshot>,
+}
+
+fn policy_worker(mut source: PolicySource) -> Result<mpsc::Receiver<PolicyUpdate>> {
+    // Keep failures ordered with successful loads: a watch channel could
+    // coalesce a failure and recovery, leaving old WireGuard sessions alive.
+    let (tx, rx) = mpsc::channel(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    thread::Builder::new()
+        .name("gateway-policy".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                let mut ticks =
+                    time::interval_at(time::Instant::now() + POLICY_REFRESH, POLICY_REFRESH);
+                ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        _ = ticks.tick() => (),
+                    }
+                    let started = time::Instant::now();
+                    let snapshot = tokio::select! {
+                        _ = tx.closed() => break,
+                        result = time::timeout(POLICY_REFRESH, source.load()) =>
+                            result.context("policy refresh timed out").and_then(|r| r),
+                    };
+                    if tx.send(PolicyUpdate { started, snapshot }).await.is_err() {
+                        break;
+                    }
+                }
+                if let PolicySource::Local(db) = source {
+                    let _ = db.close().await;
+                }
+            });
+        })?;
+    Ok(rx)
+}
+
+enum Input {
+    Udp(std::io::Result<(usize, SocketAddr)>),
+    Tun(Option<Vec<u8>>),
+}
+
+// Poll the other direction first after a win. A quiet direction never blocks
+// the busy one. Both receive futures are cancellation safe.
+async fn next_packet(
+    prefer_tun: &mut bool,
+    udp: impl Future<Output = std::io::Result<(usize, SocketAddr)>>,
+    tun: impl Future<Output = Option<Vec<u8>>>,
+) -> Input {
+    let packet = if *prefer_tun {
+        tokio::select! {
+            biased;
+            value = tun => Input::Tun(value),
+            value = udp => Input::Udp(value),
+        }
+    } else {
+        tokio::select! {
+            biased;
+            value = udp => Input::Udp(value),
+            value = tun => Input::Tun(value),
+        }
+    };
+    *prefer_tun = matches!(packet, Input::Udp(_));
+    packet
+}
+
+#[derive(Default)]
+struct SendFailures {
+    udp: u64,
+    tun: u64,
+}
+
+impl SendFailures {
+    fn send_udp(&mut self, udp: &UdpSocket, dst: SocketAddr, pkt: &[u8]) {
+        if !matches!(udp.try_send_to(pkt, dst), Ok(n) if n == pkt.len()) {
+            self.udp += 1;
+        }
+    }
+
+    fn report(&mut self) {
+        if self.udp != 0 || self.tun != 0 {
+            eprintln!("gateway send drops: udp={}, tun={}", self.udp, self.tun);
+            *self = Self::default();
+        }
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -319,7 +414,9 @@ pub async fn run(args: &[String]) -> Result<()> {
         (PolicySource::Local(db), cfg.db.with_extension("audit.sock"))
     };
     let mut engine = GatewayEngine::new(secret);
-    refresh_policy(&mut engine, &mut source).await?;
+    let initial = time::Instant::now();
+    apply_policy(&mut engine, source.load().await)?;
+    let mut updates = policy_worker(source)?;
 
     let mut builder = DeviceBuilder::new()
         .ipv4(GATEWAY_TUNNEL_IP, TUNNEL_PREFIX, None)
@@ -329,6 +426,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         builder = builder.name(&cfg.tun_name);
     }
     let tun = Arc::new(builder.build_sync().context("create gateway TUN device")?);
+    tun.set_nonblocking(true).context("set TUN nonblocking")?;
     let tun_name = tun.name().unwrap_or_else(|_| cfg.tun_name.clone());
     let interrupt = Arc::new(InterruptEvent::new()?);
     #[cfg(target_os = "linux")]
@@ -361,7 +459,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                     }
                 }
                 Ok(_) => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => break,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
                 Err(_) => break,
             }
         }
@@ -370,8 +468,12 @@ pub async fn run(args: &[String]) -> Result<()> {
     let audit = crate::audit::Reporter::start(&audit_path);
     let mut audit_tick = time::interval(Duration::from_secs(5));
     audit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut policy_tick = time::interval(POLICY_REFRESH);
-    policy_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut limiter_tick = time::interval(Duration::from_secs(1));
+    limiter_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let expiry = time::sleep_until(initial + POLICY_MAX_AGE);
+    tokio::pin!(expiry);
+    let mut prefer_tun = false;
+    let mut failures = SendFailures::default();
     let mut wg_tick = time::interval(TIMER_TICK);
     wg_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
 
@@ -396,54 +498,72 @@ pub async fn run(args: &[String]) -> Result<()> {
     };
     tokio::pin!(shutdown);
 
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => break,
-            _ = policy_tick.tick() => {
-                engine.reset_rate_limiter();
-                if let Err(err) = refresh_policy(&mut engine, &mut source).await {
+            _ = &mut shutdown => break Ok(()),
+            _ = &mut expiry => {
+                engine.sync_policy(PolicySnapshot::default());
+                eprintln!("policy worker stalled, all peers removed");
+                expiry.as_mut().reset(time::Instant::now() + POLICY_MAX_AGE);
+            }
+            update = updates.recv() => {
+                let Some(update) = update else {
+                    break Err(anyhow::anyhow!("policy worker stopped"));
+                };
+                let deadline = update.started + POLICY_MAX_AGE;
+                if deadline <= time::Instant::now() {
+                    engine.sync_policy(PolicySnapshot::default());
+                    continue;
+                }
+                expiry.as_mut().reset(deadline);
+                if let Err(err) = apply_policy(&mut engine, update.snapshot) {
                     eprintln!("policy refresh failed, all peers removed: {err}");
                 }
             }
-            _ = audit_tick.tick() => audit.flush(&mut engine.audit),
+            _ = limiter_tick.tick() => engine.reset_rate_limiter(),
+            _ = audit_tick.tick() => {
+                audit.flush(&mut engine.audit);
+                failures.report();
+            }
             _ = wg_tick.tick() => {
                 for (dst, pkt) in engine.tick_timers() {
-                    let _ = udp.send_to(&pkt, dst).await;
+                    failures.send_udp(&udp, dst, &pkt);
                 }
             }
-            res = udp.recv_from(&mut udp_buf) => {
-                let Ok((n, src)) = res else { continue };
-                let now = now_unix();
-                for action in engine.handle_udp(src, &udp_buf[..n], now) {
-                    match action {
-                        RouterAction::SendUdp(dst, pkt) => {
-                            let _ = udp.send_to(&pkt, dst).await;
-                        }
-                        RouterAction::SendTun(pkt) => {
-                            let _ = tun.send(&pkt);
+            input = next_packet(&mut prefer_tun, udp.recv_from(&mut udp_buf), tun_rx.recv()) => {
+                match input {
+                    Input::Udp(Ok((n, src))) => {
+                        for action in engine.handle_udp(src, &udp_buf[..n], now_unix()) {
+                            match action {
+                                RouterAction::SendUdp(dst, pkt) => failures.send_udp(&udp, dst, &pkt),
+                                RouterAction::SendTun(pkt) => {
+                                    if !matches!(tun.send(&pkt), Ok(n) if n == pkt.len()) {
+                                        failures.tun += 1;
+                                    }
+                                }
+                            }
                         }
                     }
-                }
-            }
-            maybe_pkt = tun_rx.recv() => {
-                let Some(pkt) = maybe_pkt else { break };
-                let now = now_unix();
-                if let Some((dst, enc)) = engine.handle_tun(&pkt, now) {
-                    let _ = udp.send_to(&enc, dst).await;
+                    Input::Udp(Err(_)) => continue,
+                    Input::Tun(Some(pkt)) => {
+                        if let Some((dst, enc)) = engine.handle_tun(&pkt, now_unix()) {
+                            failures.send_udp(&udp, dst, &enc);
+                        }
+                    }
+                    Input::Tun(None) => break Err(anyhow::anyhow!("TUN reader stopped")),
                 }
             }
         }
-    }
+    };
 
+    drop(updates);
     let _ = interrupt.trigger();
     drop(tun_rx);
     let _ = reader.join();
+    failures.report();
     audit.shutdown(&mut engine.audit).await;
-    if let PolicySource::Local(db) = source {
-        let _ = db.close().await;
-    }
-    Ok(())
+    result
 }
 
 #[cfg(test)]
@@ -516,6 +636,56 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
     }
 
     #[tokio::test]
+    async fn both_directions_progress_when_busy_and_when_one_is_idle() -> Result<()> {
+        use std::future::{pending, ready};
+        let addr: SocketAddr = "127.0.0.1:51820".parse()?;
+        let mut prefer_tun = false;
+        for i in 0..1024 {
+            let packet =
+                next_packet(&mut prefer_tun, ready(Ok((1, addr))), ready(Some(vec![1]))).await;
+            assert_eq!(matches!(packet, Input::Tun(_)), i % 2 == 1);
+        }
+        time::timeout(Duration::from_secs(1), async {
+            for _ in 0..2 {
+                assert!(matches!(
+                    next_packet(&mut prefer_tun, ready(Ok((1, addr))), pending()).await,
+                    Input::Udp(_)
+                ));
+            }
+            for _ in 0..2 {
+                assert!(matches!(
+                    next_packet(&mut prefer_tun, pending(), ready(Some(vec![1]))).await,
+                    Input::Tun(_)
+                ));
+            }
+        })
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stalled_policy_io_does_not_hold_up_packets_and_reports_failure() -> Result<()> {
+        use tokio::net::UnixListener;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("policy.sock");
+        let listener = UnixListener::bind(&path)?;
+        let mut updates = policy_worker(PolicySource::Socket(path))?;
+        let (_stalled, _) = time::timeout(Duration::from_secs(4), listener.accept()).await??;
+        let mut prefer_tun = false;
+        let packet = tokio::select! {
+            biased;
+            _ = updates.recv() => panic!("unexpected policy response"),
+            packet = next_packet(&mut prefer_tun, std::future::pending(), std::future::ready(Some(vec![1]))) => packet,
+        };
+        assert!(matches!(packet, Input::Tun(Some(_))));
+        let update = time::timeout(Duration::from_secs(4), updates.recv())
+            .await?
+            .unwrap();
+        assert!(update.snapshot.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn socket_policy_and_truncated_refresh() -> Result<()> {
         use tokio::{io::AsyncWriteExt, net::UnixListener};
         let temp = tempfile::tempdir()?;
@@ -535,9 +705,9 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         });
         let mut engine = GatewayEngine::new(StaticSecret::random_from_rng(OsRng));
         let mut source = PolicySource::Socket(path);
-        refresh_policy(&mut engine, &mut source).await?;
+        apply_policy(&mut engine, source.load().await)?;
         assert_eq!(engine.peer_count(), 1);
-        assert!(refresh_policy(&mut engine, &mut source).await.is_err());
+        assert!(apply_policy(&mut engine, source.load().await).is_err());
         assert_eq!(engine.peer_count(), 0);
         serve.await??;
         Ok(())
@@ -558,7 +728,7 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         .await?;
         let mut engine = GatewayEngine::new(StaticSecret::random_from_rng(OsRng));
         let mut source = PolicySource::Local(db);
-        refresh_policy(&mut engine, &mut source).await?;
+        apply_policy(&mut engine, source.load().await)?;
         assert_eq!(engine.peer_count(), 2);
 
         let PolicySource::Local(db) = &mut source else {
@@ -568,7 +738,7 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         sqlx::query("ALTER TABLE application_targets RENAME TO unavailable")
             .execute(db)
             .await?;
-        assert!(refresh_policy(&mut engine, &mut source).await.is_err());
+        assert!(apply_policy(&mut engine, source.load().await).is_err());
         assert_eq!(engine.peer_count(), 0);
 
         let PolicySource::Local(db) = &mut source else {
@@ -580,7 +750,7 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         )
         .execute(db)
         .await?;
-        refresh_policy(&mut engine, &mut source).await?;
+        apply_policy(&mut engine, source.load().await)?;
         assert_eq!(engine.peer_count(), 1);
         Ok(())
     }
