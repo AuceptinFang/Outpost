@@ -143,10 +143,12 @@ pub async fn list(
         sqlx::query_as("SELECT gateway_seen,dropped_packets FROM audit_status WHERE id=1")
             .fetch_one(&pool)
             .await?;
-    let (pending, retrying): (i64, i64) =
-        sqlx::query_as("SELECT COUNT(*),COUNT(last_error) FROM audit_outbox")
-            .fetch_one(&pool)
-            .await?;
+    let (pending, retrying): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) + (SELECT COUNT(*) FROM audit_sls_pending), COUNT(last_error)
+         FROM audit_outbox",
+    )
+    .fetch_one(&pool)
+    .await?;
     Ok(Json(json!({
         "flows":flows, "targets":targets, "pending":pending, "retrying":retrying,
         "gateway_seen":seen, "dropped_packets":dropped

@@ -71,18 +71,18 @@ def audit():
     return api("/api/v1/audit")
 
 
-def send_batch(path, ident):
+def send_batch(path, ident, start):
     rows = []
     for action in ["allow", "deny"]:
         bucket = {
-            "start": 1200,
+            "start": start,
             "seconds": 1200,
             "destination": "192.0.2.88",
             "user_id": 1,
             "action": action,
         }
         rows.append({"bucket": bucket, "packets": 2, "bytes": 120})
-    raw = json.dumps({"id": ident * 32, "rows": rows, "dropped_packets": 1}).encode()
+    raw = json.dumps({"id": f"{ident:032x}", "rows": rows, "dropped_packets": 1}).encode()
     with socket.socket(socket.AF_UNIX) as s:
         s.settimeout(5)
         s.connect(str(path))
@@ -184,25 +184,66 @@ with (
             },
         )
         api("/api/v1/applications/1/revoke", {})
-        for ident in ["a", "a", "b"]:
-            send_batch(root / "outpost.audit.sock", ident)
+        # Simulate 240 gateway flushes and one replay within a 20-minute window.
+        start_at = int(time.time()) // 1200 * 1200
+        first = 0xfedcba9876543210fedcba9876543210
+        for ident in [first, first, *range(1, 240)]:
+            send_batch(root / "outpost.audit.sock", ident, start_at)
         summary = audit()
-        assert summary["dropped_packets"] == 2
-        assert summary["pending"] == 8, summary
+        assert summary["dropped_packets"] == 240
+        assert summary["pending"] == 6, summary
         assert len(summary["flows"]) == 2
-        assert all(r["packets"] == 4 and r["bytes"] == 240 for r in summary["flows"])
+        assert all(r["packets"] == 480 and r["bytes"] == 28800 for r in summary["flows"])
         assert (
             len(api("/api/v1/audit?action=deny&user_id=1&dest_ip=192.0.2.88")["flows"])
             == 1
         )
         assert not api("/api/v1/audit?user_id=2")["flows"]
-        wait(lambda: audit()["retrying"] == 8)
+        # The four application events are immediate. No flow has been sent.
+        wait(lambda: audit()["retrying"] == 4)
+        db_path = root / "outpost.sqlite3"
+        with sqlite3.connect(db_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM audit_outbox").fetchone() == (4,)
+            assert db.execute(
+                "SELECT due_at, packets, bytes FROM audit_sls_pending"
+            ).fetchall() == [(start_at + 1210, 480, 28800)] * 2
     finally:
         stop(proc)
-    online.set()
+    # Restart with an open window, then advance only the test queue deadlines.
     proc, origin = start(env)
     try:
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE audit_sls_pending SET due_at=unixepoch()")
+        wait(lambda: audit()["retrying"] == 6)
+        flow_sql = "SELECT payload FROM audit_outbox WHERE event_id LIKE 'flow-%' ORDER BY id"
+        with sqlite3.connect(db_path) as db:
+            frozen = db.execute(flow_sql).fetchall()
+        events = [json.loads(payload) for (payload,) in frozen]
+        assert len(events) == 2 and {e["action"] for e in events} == {"allow", "deny"}
+        batch_key = base64.urlsafe_b64encode(first.to_bytes(16, "big")).decode().rstrip("=")
+        assert {e["event_id"] for e in events} == {f"flow-{batch_key}-0", f"flow-{batch_key}-1"}
+        assert all(
+            e["event"] == "traffic.delta" and e["window_start"] == start_at
+            and e["window_seconds"] == 1200 and e["packets"] == 480
+            and e["bytes"] == 28800 and e["user_id"] == 1 and e["dest_ip"] == "192.0.2.88"
+            for e in events
+        )
+        # A late increment cannot change a payload that SLS may already have accepted.
+        send_batch(root / "outpost.audit.sock", 240, start_at)
+        with sqlite3.connect(db_path) as db:
+            assert db.execute(flow_sql).fetchall() == frozen
+            late_ids = {row[0] for row in db.execute("SELECT event_id FROM audit_sls_pending")}
+            assert len(late_ids) == 2 and late_ids.isdisjoint(e["event_id"] for e in events)
+            assert db.execute(
+                "SELECT packets, bytes FROM audit_sls_pending"
+            ).fetchall() == [(2, 120)] * 2
+        online.set()
+        wait(lambda: audit()["pending"] == 2 and audit()["retrying"] == 0)
+        before = len(received)
+        with sqlite3.connect(db_path) as db:
+            db.execute("UPDATE audit_sls_pending SET due_at=unixepoch()")
         wait(lambda: audit()["pending"] == 0)
+        assert [p for p, _, _ in received[before:]] == ["/logstores/test-store/shards/lb"]
         verify()
         assert len(audit()["flows"]) == 2
         with sqlite3.connect(root / "outpost.sqlite3") as db:

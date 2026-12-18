@@ -219,11 +219,54 @@ async fn worker(pool: SqlitePool, client: Client, sink: Sink) {
     }
 }
 
+const SLS_BATCH: i64 = 512;
+
+/// Freeze a bounded set of closed windows before doing any network I/O.
+/// A retry must keep the original payload even when more deltas arrive.
+async fn queue_windows(pool: &SqlitePool) -> Result<()> {
+    let Some(now) = sqlx::query_scalar::<_, i64>(
+        "SELECT unixepoch() FROM audit_sls_pending WHERE due_at<=unixepoch() LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?
+    else {
+        return Ok(());
+    };
+    // Both statements use the same cutoff and total ordering under one write lock.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO audit_outbox(sink,event_id,payload)
+         SELECT 'sls',p.event_id,json_object(
+            'event_id',p.event_id,'event','traffic.delta',
+            'window_start',f.window_start,'window_seconds',f.window_seconds,
+            'user_id',f.user_id,'dest_ip',f.dest_ip,'action',f.action,
+            'packets',p.packets,'bytes',p.bytes)
+         FROM audit_sls_pending p JOIN audit_flows f ON f.id=p.flow_id
+         WHERE p.due_at<=? ORDER BY p.due_at,p.flow_id LIMIT ?",
+    )
+    .bind(now)
+    .bind(SLS_BATCH)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "DELETE FROM audit_sls_pending WHERE flow_id IN (
+            SELECT flow_id FROM audit_sls_pending WHERE due_at<=? ORDER BY due_at,flow_id LIMIT ?)",
+    )
+    .bind(now)
+    .bind(SLS_BATCH)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 async fn drain(pool: &SqlitePool, client: &Client, sink: &Sink) -> Result<bool> {
-    let limit: i64 = if matches!(sink, Sink::Webhook { .. }) {
-        1
-    } else {
-        64
+    let limit = match sink {
+        Sink::Webhook { .. } => 1,
+        Sink::Sls { .. } => {
+            queue_windows(pool).await?;
+            SLS_BATCH
+        }
     };
     let mut rows = sqlx::query_as::<_, Event>(
         "SELECT id,event_id,payload,attempts FROM audit_outbox
@@ -281,6 +324,48 @@ async fn drain(pool: &SqlitePool, client: &Client, sink: &Sink) -> Result<bool> 
 mod tests {
     use super::*;
     use aliyun_log_sdk_protobuf::LogGroupList;
+
+    #[tokio::test]
+    async fn queues_only_due_deltas_across_batch_boundaries() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let pool = crate::db::open(&dir.path().join("test.db")).await?;
+        sqlx::query("INSERT INTO users(issuer,subject) VALUES ('test','alice')")
+            .execute(&pool)
+            .await?;
+        // Local totals include traffic from before SLS was enabled.
+        sqlx::query(
+            "WITH RECURSIVE seq(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM seq WHERE i<?)
+             INSERT INTO audit_flows(id,window_start,window_seconds,user_id,dest_ip,action,packets,bytes)
+             SELECT i,i*1200,1200,1,'192.0.2.1','allow',10,600 FROM seq",
+        )
+        .bind(SLS_BATCH + 2)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO audit_sls_pending(flow_id,event_id,due_at,packets,bytes)
+             SELECT id,'flow-'||id,CASE WHEN id=? THEN unixepoch()+3600 ELSE 0 END,2,120
+             FROM audit_flows",
+        )
+        .bind(SLS_BATCH + 2)
+        .execute(&pool)
+        .await?;
+        for expected in [SLS_BATCH, SLS_BATCH + 1, SLS_BATCH + 1] {
+            queue_windows(&pool).await?;
+            let (queued, packets, bytes, pending): (i64, i64, i64, i64) = sqlx::query_as(
+                "SELECT COUNT(*), SUM(json_extract(payload,'$.packets')),
+                        SUM(json_extract(payload,'$.bytes')), (SELECT COUNT(*) FROM audit_sls_pending)
+                 FROM audit_outbox WHERE sink='sls'",
+            )
+            .fetch_one(&pool)
+            .await?;
+            assert_eq!(
+                (queued, packets, bytes),
+                (expected, 2 * expected, 120 * expected)
+            );
+            assert_eq!(queued + pending, SLS_BATCH + 2);
+        }
+        Ok(())
+    }
 
     #[test]
     fn rejects_insecure_and_ambiguous_urls() {
