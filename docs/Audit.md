@@ -48,7 +48,7 @@ window_start, window_seconds, user_id, dest_ip, action
 
 ## 流量和权限
 
-管理员进入「流量审计」可按用户、目标 IPv4 和放行或拒绝筛选，显示最近更新的 200 个分组。管理员身份由 `OUTPOST_OIDC_ADMIN_SUBJECTS` 指定。普通账号和 Agent 口令无权查看。管理员 API 为 `GET /api/v1/audit`，可选参数为 `user_id`、`dest_ip`、`action=allow|deny`。API 沿用控制台会话和请求头要求。管理操作记录仍在「操作记录」。
+管理员进入「流量审计」可按用户、目标 IPv4 和放行或拒绝筛选，显示最近更新的 200 个分组。管理员身份由 `OUTPOST_OIDC_ADMIN_SUBJECTS` 指定。普通账号无权查看。管理员 API 为 `GET /api/v1/audit`，可选参数为 `user_id`、`dest_ip`、`action=allow|deny`。API 沿用控制台会话和请求头要求。管理操作记录仍在「操作记录」。
 
 - 在「设置」调整流量审计窗口，默认 20 分钟，范围 1 到 1440 分钟。UTC 时间按窗口对齐，变更后的计数独立分组。
 - 只记录已认证设备可归属的 IPv4 策略判定。回程按远端 IP 计入同一组。放行代表策略决定，不保证对端已收到。未知 Peer、无效报文、客户端本地拦截和出口未收到的访问不会生成流量记录。不保存包内容。
