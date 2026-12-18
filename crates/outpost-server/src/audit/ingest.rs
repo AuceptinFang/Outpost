@@ -15,6 +15,26 @@ use tokio::{
 };
 
 pub(super) fn listen(pool: SqlitePool, path: PathBuf, targets: Targets) -> Result<()> {
+    if let Some(dir) = std::env::var_os("OUTPOST_GATEWAY_SOCKET_DIR") {
+        let dir = PathBuf::from(dir);
+        ensure!(
+            dir.is_absolute(),
+            "gateway socket directory must be absolute"
+        );
+        let meta = fs::metadata(&dir)?;
+        ensure!(
+            meta.is_dir() && meta.mode() & 0o027 == 0,
+            "unsafe gateway socket directory"
+        );
+        let group = Some(meta.gid());
+        bind(pool.clone(), dir.join("outpost.policy.sock"), group, None)?;
+        bind(pool, dir.join("outpost.audit.sock"), group, Some(targets))
+    } else {
+        bind(pool, path, None, Some(targets))
+    }
+}
+
+fn bind(pool: SqlitePool, path: PathBuf, group: Option<u32>, audit: Option<Targets>) -> Result<()> {
     if let Ok(info) = fs::symlink_metadata(&path) {
         ensure!(info.file_type().is_socket(), "audit path occupied");
         match std::os::unix::net::UnixStream::connect(&path) {
@@ -23,34 +43,55 @@ pub(super) fn listen(pool: SqlitePool, path: PathBuf, targets: Targets) -> Resul
         }
     }
     let listener = UnixListener::bind(&path)?;
-    let owner = fs::metadata(&path)?.uid();
-    // A capability-limited root gateway cannot override Unix socket write permissions.
-    // Authenticate via kernel peer credentials before reading any client bytes.
-    #[cfg(target_os = "linux")]
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o666))?;
-    #[cfg(not(target_os = "linux"))]
-    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    let meta = fs::metadata(&path)?;
+    let owner = meta.uid();
+    ensure!(
+        group.is_none_or(|gid| gid == meta.gid()),
+        "unexpected gateway socket group"
+    );
+    fs::set_permissions(
+        &path,
+        fs::Permissions::from_mode(if group.is_some() { 0o660 } else { 0o600 }),
+    )?;
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 continue;
             };
-            if !stream
-                .peer_cred()
-                .is_ok_and(|peer| peer.uid() == 0 || peer.uid() == owner)
-            {
+            if !stream.peer_cred().is_ok_and(|peer| {
+                peer.uid() == 0 || peer.uid() == owner || group == Some(peer.gid())
+            }) {
                 continue;
             }
+            let serve = async {
+                if let Some(targets) = audit {
+                    receive(&pool, &mut stream, targets).await
+                } else {
+                    send_policy(&pool, &mut stream).await
+                }
+            };
             if !matches!(
-                tokio::time::timeout(Duration::from_secs(5), receive(&pool, &mut stream, targets))
-                    .await,
+                tokio::time::timeout(Duration::from_secs(5), serve).await,
                 Ok(Ok(()))
             ) {
-                eprintln!("audit: gateway batch not acknowledged");
+                eprintln!("gateway IPC failed on {}", path.display());
             }
         }
     });
+    Ok(())
+}
+
+async fn send_policy(pool: &SqlitePool, stream: &mut UnixStream) -> Result<()> {
+    use outpost_audit::policy::{GatewayPolicy, MAX_POLICY_BYTES};
+    let policy = {
+        let mut conn = pool.acquire().await?;
+        GatewayPolicy::load(&mut conn).await?
+    };
+    let data = serde_json::to_vec(&policy)?;
+    ensure!(data.len() <= MAX_POLICY_BYTES, "policy exceeds frame limit");
+    stream.write_u32(data.len() as u32).await?;
+    stream.write_all(&data).await?;
     Ok(())
 }
 

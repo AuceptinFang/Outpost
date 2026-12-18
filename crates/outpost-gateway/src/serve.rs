@@ -236,13 +236,42 @@ impl Drop for NatGuard {
     }
 }
 
-async fn refresh_policy(engine: &mut GatewayEngine, db: &mut SqliteConnection) -> Result<()> {
-    match PolicySnapshot::load(db).await {
+enum PolicySource {
+    Local(SqliteConnection),
+    Socket(PathBuf),
+}
+
+impl PolicySource {
+    async fn load(&mut self) -> Result<PolicySnapshot> {
+        use outpost_audit::policy::{GatewayPolicy, MAX_POLICY_BYTES};
+        use tokio::{io::AsyncReadExt, net::UnixStream};
+        match self {
+            Self::Local(db) => Ok(PolicySnapshot::load(db).await?),
+            Self::Socket(path) => {
+                // A missing, partial or stalled response cannot extend a grant.
+                let data = time::timeout(POLICY_REFRESH, async {
+                    let mut stream = UnixStream::connect(path).await?;
+                    let len = stream.read_u32().await? as usize;
+                    ensure!(len <= MAX_POLICY_BYTES, "policy exceeds frame limit");
+                    let mut data = vec![0; len];
+                    stream.read_exact(&mut data).await?;
+                    Ok::<_, anyhow::Error>(data)
+                })
+                .await??;
+                let policy: GatewayPolicy = serde_json::from_slice(&data)?;
+                Ok(PolicySnapshot::from_policy(policy))
+            }
+        }
+    }
+}
+
+async fn refresh_policy(engine: &mut GatewayEngine, source: &mut PolicySource) -> Result<()> {
+    match source.load().await {
         Ok(snapshot) => engine.sync_policy(snapshot),
         Err(err) => {
             // A failed read may hide a revocation. Discard the sessions as well as the rules.
             engine.sync_policy(PolicySnapshot::default());
-            return Err(err.into());
+            return Err(err);
         }
     }
     Ok(())
@@ -268,17 +297,29 @@ pub async fn run(args: &[String]) -> Result<()> {
         "IPv4 forwarding is off; the installer enables it in /etc/sysctl.d/90-outpost-gateway.conf"
     );
 
-    let options = SqliteConnectOptions::new()
-        .filename(&cfg.db)
-        .create_if_missing(false)
-        .read_only(true)
-        .busy_timeout(Duration::from_millis(500));
-    let mut db = SqliteConnection::connect_with(&options)
-        .await
-        .with_context(|| format!("open SQLite database {}", cfg.db.display()))?;
-
+    let (mut source, audit_path) = if let Some(dir) = var("OUTPOST_GATEWAY_SOCKET_DIR") {
+        let dir = PathBuf::from(dir);
+        ensure!(
+            dir.is_absolute(),
+            "gateway socket directory must be absolute"
+        );
+        (
+            PolicySource::Socket(dir.join("outpost.policy.sock")),
+            dir.join("outpost.audit.sock"),
+        )
+    } else {
+        let options = SqliteConnectOptions::new()
+            .filename(&cfg.db)
+            .create_if_missing(false)
+            .read_only(true)
+            .busy_timeout(Duration::from_millis(500));
+        let db = SqliteConnection::connect_with(&options)
+            .await
+            .with_context(|| format!("open SQLite database {}", cfg.db.display()))?;
+        (PolicySource::Local(db), cfg.db.with_extension("audit.sock"))
+    };
     let mut engine = GatewayEngine::new(secret);
-    refresh_policy(&mut engine, &mut db).await?;
+    refresh_policy(&mut engine, &mut source).await?;
 
     let mut builder = DeviceBuilder::new()
         .ipv4(GATEWAY_TUNNEL_IP, TUNNEL_PREFIX, None)
@@ -326,7 +367,7 @@ pub async fn run(args: &[String]) -> Result<()> {
         }
     });
 
-    let audit = crate::audit::Reporter::start(&cfg.db);
+    let audit = crate::audit::Reporter::start(&audit_path);
     let mut audit_tick = time::interval(Duration::from_secs(5));
     audit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut policy_tick = time::interval(POLICY_REFRESH);
@@ -361,7 +402,7 @@ pub async fn run(args: &[String]) -> Result<()> {
             _ = &mut shutdown => break,
             _ = policy_tick.tick() => {
                 engine.reset_rate_limiter();
-                if let Err(err) = refresh_policy(&mut engine, &mut db).await {
+                if let Err(err) = refresh_policy(&mut engine, &mut source).await {
                     eprintln!("policy refresh failed, all peers removed: {err}");
                 }
             }
@@ -399,7 +440,9 @@ pub async fn run(args: &[String]) -> Result<()> {
     drop(tun_rx);
     let _ = reader.join();
     audit.shutdown(&mut engine.audit).await;
-    let _ = db.close().await;
+    if let PolicySource::Local(db) = source {
+        let _ = db.close().await;
+    }
     Ok(())
 }
 
@@ -473,6 +516,34 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
     }
 
     #[tokio::test]
+    async fn socket_policy_and_truncated_refresh() -> Result<()> {
+        use tokio::{io::AsyncWriteExt, net::UnixListener};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("policy.sock");
+        let listener = UnixListener::bind(&path)?;
+        let response = serde_json::to_vec(&serde_json::json!({
+            "device_rows":[{"id":1,"user_id":1,"public_key":vec![9;32]}],
+            "target_rows":[],"audit_window":1200
+        }))?;
+        let serve = tokio::spawn(async move {
+            for frame in [&response[..], &response[..2]] {
+                let (mut stream, _) = listener.accept().await?;
+                stream.write_u32(response.len() as u32).await?;
+                stream.write_all(frame).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let mut engine = GatewayEngine::new(StaticSecret::random_from_rng(OsRng));
+        let mut source = PolicySource::Socket(path);
+        refresh_policy(&mut engine, &mut source).await?;
+        assert_eq!(engine.peer_count(), 1);
+        assert!(refresh_policy(&mut engine, &mut source).await.is_err());
+        assert_eq!(engine.peer_count(), 0);
+        serve.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn failed_refresh_evicts_peers_and_recovery_respects_disablement() -> Result<()> {
         let mut db = SqliteConnection::connect("sqlite::memory:").await?;
         sqlx::migrate!("../outpost-server/migrations")
@@ -486,23 +557,30 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         .execute(&mut db)
         .await?;
         let mut engine = GatewayEngine::new(StaticSecret::random_from_rng(OsRng));
-        refresh_policy(&mut engine, &mut db).await?;
+        let mut source = PolicySource::Local(db);
+        refresh_policy(&mut engine, &mut source).await?;
         assert_eq!(engine.peer_count(), 2);
 
+        let PolicySource::Local(db) = &mut source else {
+            unreachable!()
+        };
         // Break the second query, after reading the active devices.
         sqlx::query("ALTER TABLE application_targets RENAME TO unavailable")
-            .execute(&mut db)
+            .execute(db)
             .await?;
-        assert!(refresh_policy(&mut engine, &mut db).await.is_err());
+        assert!(refresh_policy(&mut engine, &mut source).await.is_err());
         assert_eq!(engine.peer_count(), 0);
 
+        let PolicySource::Local(db) = &mut source else {
+            unreachable!()
+        };
         sqlx::raw_sql(
             "UPDATE users SET disabled_at=unixepoch() WHERE id=1;
              ALTER TABLE unavailable RENAME TO application_targets;",
         )
-        .execute(&mut db)
+        .execute(db)
         .await?;
-        refresh_policy(&mut engine, &mut db).await?;
+        refresh_policy(&mut engine, &mut source).await?;
         assert_eq!(engine.peer_count(), 1);
         Ok(())
     }

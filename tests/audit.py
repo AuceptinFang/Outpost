@@ -210,8 +210,25 @@ with (
     finally:
         stop(proc)
     # Restart with an open window, then advance only the test queue deadlines.
+    ipc = root / "ipc"
+    ipc.mkdir(mode=0o750)
+    env["OUTPOST_GATEWAY_SOCKET_DIR"] = str(ipc)
     proc, origin = start(env)
     try:
+        with socket.socket(socket.AF_UNIX) as stream:
+            stream.settimeout(3)
+            stream.connect(str(ipc / "outpost.policy.sock"))
+            with stream.makefile("rb") as frame:
+                size, = struct.unpack(">I", frame.read(4))
+                policy = json.loads(frame.read(size))
+            assert policy["device_rows"] == []
+            assert policy["audit_window"] == 1200
+            target, = policy["target_rows"]
+            assert set(target) == {"application_id", "user_id", "network", "prefix",
+                                   "expires_at", "invalidated_at"}
+            assert target["invalidated_at"] is not None
+        for name in ["outpost.audit.sock", "outpost.policy.sock"]:
+            assert (ipc / name).stat().st_mode & 0o777 == 0o660
         with sqlite3.connect(db_path) as db:
             db.execute("UPDATE audit_sls_pending SET due_at=unixepoch()")
         wait(lambda: audit()["retrying"] == 6)
@@ -229,7 +246,7 @@ with (
             for e in events
         )
         # A late increment cannot change a payload that SLS may already have accepted.
-        send_batch(root / "outpost.audit.sock", 240, start_at)
+        send_batch(ipc / "outpost.audit.sock", 240, start_at)
         with sqlite3.connect(db_path) as db:
             assert db.execute(flow_sql).fetchall() == frozen
             late_ids = {row[0] for row in db.execute("SELECT event_id FROM audit_sls_pending")}

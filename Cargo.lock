@@ -1946,6 +1946,7 @@ version = "0.1.0"
 dependencies = [
  "outpost-protocol",
  "serde",
+ "sqlx",
 ]
 
 [[package]]

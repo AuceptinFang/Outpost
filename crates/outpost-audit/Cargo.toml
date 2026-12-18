@@ -10,3 +10,4 @@ workspace = true
 [dependencies]
 serde.workspace = true
 outpost-protocol.workspace = true
+sqlx.workspace = true

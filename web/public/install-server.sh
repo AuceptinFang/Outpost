@@ -75,6 +75,8 @@ main() {
     return
   fi
 
+  # The two dynamic service users share only the local gateway sockets.
+  getent group outpost-ipc >/dev/null || groupadd --system outpost-ipc
   install -d -o root -m 755 "$lib"
   for name in outpost-server outpost-gateway; do
     install -o root -m 755 "$tmp/$name" "$lib/.$name.new"

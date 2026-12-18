@@ -43,6 +43,23 @@ if sh -s -- --check < web/public/install.sh; then exit 1; fi
 if sh -s -- http://invalid.example < web/public/install.sh; then exit 1; fi
 test ! -e "$fixture/elevated"
 
+# Keep the public UDP process separate from the database owner.
+unit=packaging/linux/outpost-gateway.service
+grep -qx 'DynamicUser=yes' "$unit"
+grep -qx 'User=outpost-gateway' "$unit"
+grep -qx 'CapabilityBoundingSet=CAP_NET_ADMIN' "$unit"
+grep -qx 'AmbientCapabilities=CAP_NET_ADMIN' "$unit"
+for service in "$unit" packaging/linux/outpost-server.service; do
+  grep -qx 'Group=outpost-ipc' "$service"
+  grep -qx 'Environment=OUTPOST_GATEWAY_SOCKET_DIR=/run/outpost' "$service"
+  if command -v systemd-analyze >/dev/null; then
+    sed 's|^ExecStart=.*|ExecStart=/bin/true|' "$service" > "$fixture/${service##*/}"
+  fi
+done
+if command -v systemd-analyze >/dev/null; then
+  systemd-analyze verify "$fixture/outpost-server.service" "$fixture/outpost-gateway.service"
+fi
+
 # The server installer verifies its own Linux package the same way.
 if [ "$(uname -s)" = Linux ]; then
   pkg="outpost-server-linux-$arch.tar.gz"

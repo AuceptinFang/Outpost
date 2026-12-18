@@ -1,8 +1,9 @@
 //! Point-in-time policy snapshot loaded from the control database for O(1)
 //! per-packet enforcement in the gateway data plane.
 use crate::{Decision, Denial};
+use outpost_audit::policy::GatewayPolicy;
 use outpost_protocol::{Range, device::tunnel_ipv4, is_public};
-use sqlx::{Connection, SqliteConnection};
+use sqlx::SqliteConnection;
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr},
@@ -32,41 +33,17 @@ pub struct PolicySnapshot {
     reports: HashMap<i64, Vec<Report>>,
 }
 
-#[derive(sqlx::FromRow)]
-struct DeviceRow {
-    id: i64,
-    user_id: i64,
-    public_key: Vec<u8>,
-}
-
-#[derive(sqlx::FromRow)]
-struct TargetRow {
-    application_id: i64,
-    user_id: i64,
-    expires_at: i64,
-    invalidated_at: Option<i64>,
-    network: Vec<u8>,
-    prefix: u8,
-}
-
 impl PolicySnapshot {
-    /// Load active devices and all submitted reports in one read transaction.
     pub async fn load(db: &mut SqliteConnection) -> Result<Self, sqlx::Error> {
-        let mut tx = db.begin().await?;
+        Ok(Self::from_policy(GatewayPolicy::load(db).await?))
+    }
 
-        let device_rows: Vec<DeviceRow> = sqlx::query_as(
-            "SELECT d.id, d.user_id, d.public_key
-             FROM devices d
-             JOIN users u ON u.id = d.user_id
-             WHERE u.disabled_at IS NULL
-               AND d.revoked_at IS NULL
-               AND d.registered_at <= unixepoch()
-               AND length(d.public_key) = 32
-               AND NOT EXISTS (SELECT 1 FROM auth_mode WHERE issuer <> u.issuer)",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-
+    pub fn from_policy(policy: GatewayPolicy) -> Self {
+        let GatewayPolicy {
+            device_rows,
+            target_rows,
+            audit_window,
+        } = policy;
         let mut devices = HashMap::with_capacity(device_rows.len());
         for row in device_rows {
             let Ok(public_key): Result<[u8; 32], _> = row.public_key.try_into() else {
@@ -85,29 +62,6 @@ impl PolicySnapshot {
                 },
             );
         }
-
-        // Order newest submission first so the first matching report wins,
-        // matching `outpost_gateway::check` (latest submission wins, no fallback).
-        let target_rows: Vec<TargetRow> = sqlx::query_as(
-            "SELECT a.id AS application_id, a.user_id, a.expires_at, a.invalidated_at,
-                    t.network, t.prefix
-             FROM applications a
-             JOIN users u ON u.id = a.user_id
-             JOIN application_targets t ON t.application_id = a.id
-             WHERE u.disabled_at IS NULL
-               AND a.submitted_at <= unixepoch()
-               AND NOT EXISTS (SELECT 1 FROM auth_mode WHERE issuer <> u.issuer)
-             ORDER BY a.user_id, a.submitted_at DESC, a.id DESC",
-        )
-        .fetch_all(&mut *tx)
-        .await?;
-
-        let minutes: u32 =
-            sqlx::query_scalar("SELECT audit_minutes FROM console_settings WHERE id=1")
-                .fetch_one(&mut *tx)
-                .await?;
-        let audit_window = std::num::NonZeroU32::new(minutes * 60);
-        tx.commit().await?;
 
         let mut reports: HashMap<i64, Vec<Report>> = HashMap::new();
         for row in target_rows {
@@ -129,11 +83,11 @@ impl PolicySnapshot {
             }
         }
 
-        Ok(Self {
+        Self {
             devices,
             reports,
             audit_window,
-        })
+        }
     }
 
     pub fn devices(&self) -> impl Iterator<Item = &ActiveDevice> {
