@@ -70,6 +70,7 @@ export type Snapshot = {
   users: Account[];
   devices: Device[];
   events: Event[];
+  next?: Partial<Record<string, number | null>>;
   /** The viewer's unexpired agent tokens. */
   agent_tokens?: number;
 };
@@ -151,9 +152,14 @@ export async function api(path: string, method: string, body?: unknown) {
 }
 export type SignedOut = { signedOut: "login" | "forbidden" | "expired" };
 
-export async function load(): Promise<Snapshot | SignedOut> {
+export async function load(
+  section: string,
+  before?: number,
+): Promise<Snapshot | SignedOut> {
+  const params = new URLSearchParams({ section });
+  if (before != null) params.set("before", String(before));
   try {
-    return await (await api("/api/v1/console", "GET")).json();
+    return await (await api("/api/v1/console?" + params, "GET")).json();
   } catch (error) {
     // Replace the previous session's data instead of serving a stale snapshot.
     if (error instanceof Error && error.message === "loginRequired")
@@ -182,7 +188,10 @@ export function useEndSession() {
     async (signedOut: SignedOut["signedOut"]) => {
       await cache.cancelQueries({ queryKey: ["console"] });
       cache.removeQueries({ queryKey: ["audit"] });
-      cache.setQueryData(["console"], { signedOut });
+      cache.setQueriesData(
+        { queryKey: ["console"] },
+        { pages: [{ signedOut }], pageParams: [undefined] },
+      );
     },
     [cache],
   );

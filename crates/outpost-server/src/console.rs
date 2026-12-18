@@ -3,7 +3,7 @@ use crate::auth::Viewer;
 use crate::devices::{Change, Changes};
 use axum::{
     Extension, Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post, put},
@@ -99,7 +99,10 @@ struct Device {
     name: String,
     platform: String,
     last_seen_at: Option<i64>,
+    #[sqlx(skip)]
     online: bool,
+    #[serde(skip)]
+    online_until: Option<i64>,
     registered_at: i64,
     revoked_at: Option<i64>,
 }
@@ -122,16 +125,63 @@ struct Snapshot {
     users: Vec<User>,
     devices: Vec<Device>,
     events: Vec<Event>,
+    next: Cursors,
     /// The viewer's unexpired agent tokens.
     agent_tokens: i64,
+}
+
+#[derive(Deserialize, PartialEq, Default)]
+#[serde(rename_all = "lowercase")]
+enum Section {
+    #[default]
+    All,
+    Mine,
+    Applications,
+    Devices,
+    Users,
+    Events,
+    Meta,
+}
+
+#[derive(Default, Deserialize)]
+struct Page {
+    #[serde(default)]
+    section: Section,
+    before: Option<i64>,
+    limit: Option<usize>,
+}
+
+#[derive(Default, Serialize)]
+struct Cursors {
+    applications: Option<i64>,
+    users: Option<i64>,
+    devices: Option<i64>,
+    events: Option<i64>,
+}
+
+fn cursor<T>(items: &mut Vec<T>, limit: usize, id: impl Fn(&T) -> i64) -> Option<i64> {
+    if items.len() <= limit {
+        return None;
+    }
+    items.truncate(limit);
+    items.last().map(id)
 }
 
 async fn snapshot(
     State(pool): State<SqlitePool>,
     Extension(viewer): Extension<Viewer>,
+    Extension(changes): Extension<Changes>,
+    Query(page): Query<Page>,
 ) -> Api<Json<Snapshot>> {
+    let limit = page.limit.unwrap_or(100);
+    if !(1..=200).contains(&limit) {
+        return Err(Error(StatusCode::BAD_REQUEST, "invalidLimit"));
+    }
+    let fetch = (limit + 1) as i64;
+    let before = page.before.unwrap_or(i64::MAX);
+    let mut next = Cursors::default();
     let mut tx = pool.begin().await?;
-    let scope = if viewer.admin {
+    let scope = if viewer.admin && (page.section != Section::Mine || viewer.local) {
         None
     } else {
         Some(viewer.id.ok_or(Error(StatusCode::FORBIDDEN, "forbidden"))?)
@@ -139,64 +189,133 @@ async fn snapshot(
     let settings = sqlx::query_as("SELECT * FROM console_settings WHERE id=1")
         .fetch_one(&mut *tx)
         .await?;
-    let mut applications: Vec<Application> = sqlx::query_as(
-        "SELECT * FROM applications WHERE ?1 IS NULL OR user_id=?1 ORDER BY id DESC",
-    )
-    .bind(scope)
-    .fetch_all(&mut *tx)
-    .await?;
-    let targets: Vec<(i64, Vec<u8>, u8)> = sqlx::query_as(
-        "SELECT application_id,network,prefix FROM application_targets t JOIN applications a ON a.id=t.application_id WHERE ?1 IS NULL OR a.user_id=?1 ORDER BY application_id DESC,network,prefix"
-    ).bind(scope).fetch_all(&mut *tx).await?;
-    for (id, network, prefix) in targets {
-        let Some(range) = Range::from_bytes(&network, prefix) else {
-            continue;
+    let mut applications: Vec<Application> = vec![];
+    if matches!(
+        page.section,
+        Section::All | Section::Mine | Section::Applications
+    ) {
+        let query = match scope {
+            Some(id) => sqlx::query_as(
+                "SELECT * FROM applications WHERE user_id=? AND id<? ORDER BY id DESC LIMIT ?",
+            )
+            .bind(id),
+            None => {
+                sqlx::query_as("SELECT * FROM applications WHERE id<? ORDER BY id DESC LIMIT ?")
+            }
         };
-        if let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) {
-            applications[index].targets.push(range.to_string());
-        }
+        applications = query.bind(before).bind(fetch).fetch_all(&mut *tx).await?;
+        next.applications = cursor(&mut applications, limit, |r| r.id);
     }
-    let hosts: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
-        "SELECT application_id,name,address FROM application_hosts h JOIN applications a ON a.id=h.application_id WHERE ?1 IS NULL OR a.user_id=?1 ORDER BY application_id DESC,name,address"
-    ).bind(scope).fetch_all(&mut *tx).await?;
-    for (id, name, address) in hosts {
-        let Some(range) = Range::from_bytes(&address, 128) else {
-            continue;
-        };
-        let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) else {
-            continue;
-        };
-        let list = &mut applications[index].hosts;
-        if list.last().is_none_or(|host| host.name != name) {
-            list.push(Host {
-                name,
-                addresses: vec![],
-            });
-        }
-        if let Some(host) = list.last_mut() {
-            host.addresses.push(range.net().addr().to_string());
-        }
-    }
-    let users =
-        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE ?2 IS NULL OR id=?2 ORDER BY id")
-            .bind(LOCAL_ISSUER).bind(scope)
-            .fetch_all(&mut *tx)
-            .await?;
-    let devices = sqlx::query_as(
-        "SELECT id,user_id,registered_at,revoked_at,name,platform,last_seen_at,
-        (revoked_at IS NULL AND coalesce(online_until,0)>unixepoch()) AS online
-        FROM devices WHERE ?1 IS NULL OR user_id=?1 ORDER BY id DESC",
-    )
-    .bind(scope)
-    .fetch_all(&mut *tx)
-    .await?;
-    let events = sqlx::query_as("SELECT * FROM console_events WHERE ? ORDER BY id DESC LIMIT 200")
-        .bind(viewer.admin)
+    if !applications.is_empty() {
+        let ids =
+            serde_json::to_string(&applications.iter().map(|r| r.id).collect::<Vec<_>>()).unwrap();
+        let targets: Vec<(i64, Vec<u8>, u8)> = sqlx::query_as(
+            "SELECT application_id,network,prefix FROM application_targets
+             WHERE application_id IN (SELECT value FROM json_each(?))
+             ORDER BY application_id DESC,network,prefix",
+        )
+        .bind(&ids)
         .fetch_all(&mut *tx)
         .await?;
-    let now = sqlx::query_scalar("SELECT unixepoch()")
+        for (id, network, prefix) in targets {
+            let Some(range) = Range::from_bytes(&network, prefix) else {
+                continue;
+            };
+            if let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) {
+                applications[index].targets.push(range.to_string());
+            }
+        }
+        let hosts: Vec<(i64, String, Vec<u8>)> = sqlx::query_as(
+            "SELECT application_id,name,address FROM application_hosts
+             WHERE application_id IN (SELECT value FROM json_each(?))
+             ORDER BY application_id DESC,name,address",
+        )
+        .bind(&ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (id, name, address) in hosts {
+            let Some(range) = Range::from_bytes(&address, 128) else {
+                continue;
+            };
+            let Ok(index) = applications.binary_search_by(|row| id.cmp(&row.id)) else {
+                continue;
+            };
+            let list = &mut applications[index].hosts;
+            if list.last().is_none_or(|host| host.name != name) {
+                list.push(Host {
+                    name,
+                    addresses: vec![],
+                });
+            }
+            if let Some(host) = list.last_mut() {
+                host.addresses.push(range.net().addr().to_string());
+            }
+        }
+    }
+    let now: i64 = sqlx::query_scalar("SELECT unixepoch()")
         .fetch_one(&mut *tx)
         .await?;
+    let mut devices: Vec<Device> = vec![];
+    if matches!(page.section, Section::All | Section::Devices) {
+        let query = match scope {
+            Some(id) => sqlx::query_as(
+                "SELECT id,user_id,registered_at,revoked_at,name,platform,last_seen_at,online_until
+                FROM devices WHERE user_id=? AND id<? ORDER BY id DESC LIMIT ?",
+            )
+            .bind(id),
+            None => sqlx::query_as(
+                "SELECT id,user_id,registered_at,revoked_at,name,platform,last_seen_at,online_until
+                FROM devices WHERE id<? ORDER BY id DESC LIMIT ?",
+            ),
+        };
+        devices = query.bind(before).bind(fetch).fetch_all(&mut *tx).await?;
+        next.devices = cursor(&mut devices, limit, |d| d.id);
+        for d in &mut devices {
+            if let Some(until) = d.online_until
+                && d.revoked_at.is_none()
+            {
+                let seen = changes.seen(d.id);
+                d.last_seen_at = d.last_seen_at.max(seen);
+                d.online =
+                    until > now || seen.is_some_and(|t| t + crate::devices::ONLINE_SECONDS > now);
+            }
+        }
+    }
+    let mut events: Vec<Event> = vec![];
+    if viewer.admin && matches!(page.section, Section::All | Section::Events) {
+        events = sqlx::query_as("SELECT * FROM console_events WHERE id<? ORDER BY id DESC LIMIT ?")
+            .bind(before)
+            .bind(fetch)
+            .fetch_all(&mut *tx)
+            .await?;
+        next.events = cursor(&mut events, limit, |e| e.id);
+    }
+    let mut users: Vec<User> = if let Some(user) = scope {
+        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE id=?")
+            .bind(LOCAL_ISSUER)
+            .bind(user)
+            .fetch_all(&mut *tx)
+            .await?
+    } else if matches!(page.section, Section::All | Section::Users) {
+        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE id<? ORDER BY id DESC LIMIT ?")
+            .bind(LOCAL_ISSUER).bind(before).bind(fetch).fetch_all(&mut *tx).await?
+    } else {
+        // Hydrate only the accounts referenced by this page, including disabled accounts.
+        let mut ids = BTreeSet::new();
+        ids.extend(applications.iter().map(|r| r.user_id));
+        ids.extend(devices.iter().map(|r| r.user_id));
+        for e in &events {
+            ids.insert(e.actor_id);
+            if matches!(e.action.as_str(), "enabled" | "disabled") {
+                ids.insert(e.object_id);
+            }
+        }
+        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(LOCAL_ISSUER).bind(serde_json::to_string(&ids).unwrap()).fetch_all(&mut *tx).await?
+    };
+    if matches!(page.section, Section::All | Section::Users) {
+        next.users = cursor(&mut users, limit, |u| u.id);
+    }
     let agent_tokens = sqlx::query_scalar(
         "SELECT COUNT(*) FROM agent_tokens WHERE user_id=? AND expires_at>unixepoch()",
     )
@@ -214,6 +333,7 @@ async fn snapshot(
         users,
         devices,
         events,
+        next,
         agent_tokens,
     }))
 }
@@ -478,4 +598,69 @@ async fn user_status(
     .await?;
     let _ = changes.send(Change::User(id));
     Ok(status)
+}
+
+#[tokio::test]
+async fn pages_are_scoped_before_loading_targets() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let db = crate::db::open(&tmp.path().join("pages.db")).await?;
+    sqlx::raw_sql(
+        "INSERT INTO users(issuer,subject) VALUES ('test','one'),('test','two');
+         WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM ids WHERE i<205)
+         INSERT INTO applications(id,user_id,reason,agreement_version,accepted_at,submitted_at,expires_at)
+             SELECT i,1+i%2,'test','v1',0,1,10 FROM ids;
+         INSERT INTO application_targets(application_id,network,last,prefix)
+             SELECT id,x'00000000000000000000ffffc0000201',x'00000000000000000000ffffc0000201',128
+             FROM applications;
+         INSERT INTO application_hosts(application_id,name,address)
+             SELECT application_id,'test.example',network FROM application_targets;"
+    ).execute(&db).await?;
+    let load = |admin, section, before, limit| {
+        snapshot(
+            State(db.clone()),
+            Extension(Viewer {
+                id: Some(1),
+                subject: "one".into(),
+                local: false,
+                admin,
+                agent: false,
+            }),
+            Extension(Changes::new(2)),
+            Query(Page {
+                section,
+                before,
+                limit,
+            }),
+        )
+    };
+    let Json(a) = load(false, Section::All, None, None).await.ok().unwrap();
+    assert_eq!(a.applications.len(), 100);
+    assert_eq!(a.users.len(), 1);
+    assert_eq!(a.next.applications, Some(6));
+    assert!(
+        a.applications
+            .iter()
+            .all(|r| r.user_id == 1 && r.targets.len() == 1 && r.hosts.len() == 1)
+    );
+    let Json(b) = load(false, Section::Applications, a.next.applications, None)
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!(
+        b.applications.iter().map(|r| r.id).collect::<Vec<_>>(),
+        vec![4, 2]
+    );
+    assert_eq!(b.next.applications, None);
+    let Json(c) = load(true, Section::Mine, None, Some(1)).await.ok().unwrap();
+    assert_eq!(c.applications[0].id, 204);
+    let Json(d) = load(true, Section::Applications, None, Some(1))
+        .await
+        .ok()
+        .unwrap();
+    assert_eq!((d.applications[0].id, d.users[0].id), (205, 2));
+    assert!(matches!(
+        load(false, Section::All, None, Some(201)).await,
+        Err(Error(StatusCode::BAD_REQUEST, _))
+    ));
+    Ok(())
 }

@@ -20,7 +20,7 @@ import {
   QueryClient,
   QueryClientProvider,
   useMutation,
-  useQuery,
+  useInfiniteQuery,
 } from "@tanstack/react-query";
 import {
   Activity,
@@ -275,7 +275,15 @@ function Navigation({ pages }: { pages: Page[] }) {
   );
 }
 
-function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
+function Console({
+  data,
+  offline,
+  more,
+}: {
+  data: Snapshot;
+  offline: boolean;
+  more: ReactNode;
+}) {
   const { pathname } = useLocation();
   const { viewer } = data;
   const [showIdentity, setShowIdentity] = useState(false);
@@ -439,6 +447,7 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
           ))}
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        {more}
       </div>
       {showIdentity && (
         <Identity data={data} close={() => setShowIdentity(false)} />
@@ -491,18 +500,35 @@ function App() {
     sessionChanges?.addEventListener("message", receive);
     return () => sessionChanges?.removeEventListener("message", receive);
   }, [endSession]);
-  const query = useQuery({
-    queryKey: ["console"],
-    queryFn: load,
+  const { pathname } = useLocation();
+  const section =
+    new Map([
+      ["/", "mine"],
+      ["/reports", "applications"],
+      ["/devices", "devices"],
+      ["/users", "users"],
+      ["/audit", "users"],
+      ["/log", "events"],
+    ]).get(pathname) ?? "meta";
+  const query = useInfiniteQuery({
+    queryKey: ["console", section],
+    queryFn: ({ pageParam }) => load(section, pageParam),
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: (last) =>
+      "signedOut" in last
+        ? undefined
+        : last.next?.[section === "mine" ? "applications" : section],
     retry: 1,
+    gcTime: 0,
     refetchInterval: (q) =>
-      q.state.data && "signedOut" in q.state.data
+      q.state.data?.pages.some((p) => "signedOut" in p)
         ? false
-        : window.location.hash.startsWith("#/devices")
+        : section === "devices"
           ? 5000
           : 15000,
   });
-  const data = query.data;
+  const pages = query.data?.pages ?? [];
+  const data = pages[0];
   if (!data)
     return (
       <p
@@ -512,12 +538,47 @@ function App() {
         {query.isError ? "无法连接服务，稍后会自动重试。" : "正在载入…"}
       </p>
     );
+  const ended = pages.find((p): p is SignedOut => "signedOut" in p);
+  if (ended) return <Login {...ended} />;
   if ("signedOut" in data) return <Login {...data} />;
+  const visible = pages.filter(
+    (p): p is Snapshot =>
+      "viewer" in p &&
+      p.viewer.id === data.viewer.id &&
+      p.viewer.admin === data.viewer.admin &&
+      p.viewer.local === data.viewer.local,
+  );
+  const merge = <T extends { id: number }>(items: T[]) =>
+    Array.from(new Map(items.map((item) => [item.id, item])).values());
+  const combined: Snapshot = {
+    ...data,
+    users: merge(visible.flatMap((p) => p.users)),
+    applications: merge(visible.flatMap((p) => p.applications)),
+    events: merge(visible.flatMap((p) => p.events)),
+    devices: merge(visible.flatMap((p) => p.devices)),
+  };
   // Reset drafts and open dialogs when a different account signs in.
   return (
     <Console
       key={data.viewer.local ? "local" : data.viewer.id}
-      data={data}
+      data={combined}
+      more={
+        query.hasNextPage && (
+          <div className="flex items-center justify-end gap-3 text-sm">
+            <span className="text-muted-foreground">
+              当前仅显示已加载的记录
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={query.isFetching}
+              onClick={() => void query.fetchNextPage()}
+            >
+              加载更多
+            </Button>
+          </div>
+        )
+      }
       offline={query.isError}
     />
   );
