@@ -25,7 +25,12 @@ use std::{
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::UdpSocket, sync::broadcast, task::JoinSet, time};
+use tokio::{
+    net::UdpSocket,
+    sync::{broadcast, oneshot},
+    task::JoinSet,
+    time,
+};
 use tun_rs::{DeviceBuilder, InterruptEvent};
 
 const TIMER_TICK: Duration = Duration::from_millis(250);
@@ -387,6 +392,10 @@ pub async fn run(args: &[String]) -> Result<()> {
     let mut failures = forward::Failures::default();
     let mut udp_drops = 0u64;
     let mut udp_buf = [0u8; 2048];
+    // Handshakes wait in the socket buffer until every worker has the first
+    // policy, or an unknown device would be dropped and wait 5 s to retry.
+    let mut admitting = false;
+    let mut first: Option<(oneshot::Receiver<()>, oneshot::Sender<()>)> = None;
 
     let shutdown = async {
         #[cfg(unix)]
@@ -422,11 +431,19 @@ pub async fn run(args: &[String]) -> Result<()> {
                 let Some(update) = update else {
                     break Err(anyhow::anyhow!("policy worker stopped"));
                 };
-                let (snapshot, ack) = update.into_parts();
+                let (snapshot, mut ack) = update.into_parts();
+                if !admitting {
+                    let (installed, done) = oneshot::channel();
+                    first = Some((done, std::mem::replace(&mut ack, installed)));
+                }
                 let next = forward::Update::new(snapshot, Some(&routes_tx.borrow()), cfg.workers, Some(ack));
                 by_key = device_routes(&next);
                 routes_tx.send_replace(next.lanes.clone());
                 let _ = policies.send(next);
+            }
+            _ = async { (&mut first.as_mut().unwrap().0).await }, if first.is_some() => {
+                let _ = first.take().unwrap().1.send(());
+                admitting = true;
             }
             _ = limiter_tick.tick() => ingress.reset_rate_limiter(),
             _ = report.tick() => {
@@ -437,7 +454,7 @@ pub async fn run(args: &[String]) -> Result<()> {
                 }
                 failures.report("control");
             }
-            packet = udp.recv_from(&mut udp_buf) => {
+            packet = udp.recv_from(&mut udp_buf), if admitting => {
                 let Ok((n, src)) = packet else { continue; };
                 match ingress.dispatch(src, &udp_buf[..n]) {
                     Ok(packet) => {

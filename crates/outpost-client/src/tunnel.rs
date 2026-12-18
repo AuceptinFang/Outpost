@@ -20,12 +20,16 @@ use std::{
     collections::BTreeSet,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::{Arc, Mutex},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::watch;
 
 const MAX_PACKET: usize = 2048;
 const KEEPALIVE_SECS: u16 = 25;
+// A restarted exit has lost every session, and WireGuard alone notices only
+// after 15 s. Unanswered traffic probes it with a new handshake sooner.
+const STALL: Duration = Duration::from_secs(2);
+const PROBE_INTERVAL: Duration = Duration::from_secs(10);
 
 fn now_unix() -> i64 {
     SystemTime::now()
@@ -87,6 +91,8 @@ pub struct ClientTunnel {
     routes: BTreeSet<Ipv4Net>,
     tx_packets: u64,
     rx_packets: u64,
+    unanswered_since: Option<Instant>,
+    last_probe: Option<Instant>,
 }
 
 impl ClientTunnel {
@@ -114,6 +120,8 @@ impl ClientTunnel {
             routes: BTreeSet::new(),
             tx_packets: 0,
             rx_packets: 0,
+            unanswered_since: None,
+            last_probe: None,
         })
     }
 
@@ -160,6 +168,7 @@ impl ClientTunnel {
             TunnResult::Done => Ok(None),
             TunnResult::WriteToNetwork(pkt) => {
                 self.tx_packets += 1;
+                self.unanswered_since.get_or_insert_with(Instant::now);
                 Ok(Some(pkt.to_vec()))
             }
             TunnResult::Err(e) => bail!("WireGuard encapsulate: {e:?}"),
@@ -184,6 +193,7 @@ impl ClientTunnel {
                         && dst == self.tunnel_ip
                     {
                         self.rx_packets += 1;
+                        self.unanswered_since = None;
                         actions.push(ClientAction::SendTun(pkt.to_vec()));
                     }
                     break;
@@ -195,6 +205,16 @@ impl ClientTunnel {
     }
 
     pub fn tick_timers(&mut self) -> Result<Option<Vec<u8>>> {
+        self.tick_timers_at(Instant::now())
+    }
+
+    fn tick_timers_at(&mut self, now: Instant) -> Result<Option<Vec<u8>>> {
+        if self.unanswered_since.is_some_and(|t| now >= t + STALL)
+            && self.last_probe.is_none_or(|t| now >= t + PROBE_INTERVAL)
+        {
+            self.last_probe = Some(now);
+            return self.initiate();
+        }
         let mut out = [0u8; MAX_PACKET];
         match self.wg.update_timers(&mut out) {
             TunnResult::Done => Ok(None),
@@ -881,7 +901,7 @@ mod tests {
         let mut client = ClientTunnel::new(client_sk, gw_pk, tunnel_ip)?;
         client.set_routes(["198.51.100.0/24".parse().unwrap()].into_iter().collect());
 
-        let mut gw = Tunn::new(gw_sk, client_pk, None, None, 1, None);
+        let mut gw = Tunn::new(gw_sk.clone(), client_pk, None, None, 1, None);
         let mut buf = [0u8; 2048];
         let gw_ip = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
@@ -945,6 +965,31 @@ mod tests {
             vec![ClientAction::SendTun(reply)]
         );
         assert_eq!(client.rx_packets(), 1);
+
+        // The exit restarts and drops the old session: after 2 s without a
+        // reply the client handshakes again, at most once per 10 s.
+        let mut gw = Tunn::new(gw_sk, client_pk, None, None, 2, None);
+        client
+            .handle_outbound(&allowed_pkt)?
+            .expect("sent on the old session");
+        let start = Instant::now();
+        assert!(
+            client
+                .tick_timers_at(start + Duration::from_secs(1))?
+                .is_none()
+        );
+        let init = client
+            .tick_timers_at(start + STALL)?
+            .expect("probe handshake");
+        assert!(
+            client
+                .tick_timers_at(start + STALL + Duration::from_secs(1))?
+                .is_none()
+        );
+        assert!(matches!(
+            gw.decapsulate(None, &init, &mut buf),
+            TunnResult::WriteToNetwork(_)
+        ));
         Ok(())
     }
 }
