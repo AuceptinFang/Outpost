@@ -67,14 +67,28 @@ impl Service {
         Ok(Self { operator })
     }
 
-    fn from_env() -> Result<Self> {
-        #[cfg(unix)]
+    #[cfg(unix)]
+    fn installing_user() -> Result<Self> {
         if let Ok(uid) = env::var("SUDO_UID")
             && !uid.is_empty()
         {
             return Self::parse(Some(&uid));
         }
         Ok(Self { operator: None })
+    }
+
+    #[cfg(windows)]
+    fn installing_user() -> Result<Self> {
+        use winsafe::{ConvertSidToStringSid, HPROCESS, TokenInfo, co};
+
+        // The elevated installer and its unelevated desktop share a user SID.
+        let token = HPROCESS::GetCurrentProcess().OpenProcessToken(co::TOKEN::QUERY)?;
+        let TokenInfo::User(user) = token.GetTokenInformation(co::TOKEN_INFORMATION_CLASS::User)?
+        else {
+            bail!("无法确定安装账号");
+        };
+        let sid = ConvertSidToStringSid(user.User.Sid().context("无法确定安装账号 SID")?)?;
+        Self::parse(Some(&sid))
     }
 }
 
@@ -217,7 +231,7 @@ fn install_context(program: PathBuf, service: Service) -> Result<ServiceInstallC
 pub fn install() -> Result<()> {
     let manager = manager()?;
     ensure!(!installed()?, "outpostd 已注册，请先卸载原服务");
-    let ctx = install_context(daemon_program()?, Service::from_env()?)?;
+    let ctx = install_context(daemon_program()?, Service::installing_user()?)?;
     let label = ctx.label.clone();
     manager.install(ctx).context("注册 outpostd 失败")?;
     manager
@@ -260,6 +274,17 @@ mod tests {
     const OPERATOR: &str = "501";
     #[cfg(windows)]
     const OPERATOR: &str = "S-1-5-21-100-200-300-1001";
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_install_binds_the_process_user_sid() -> Result<()> {
+        let service = Service::installing_user()?;
+        let sid = service.operator.clone().expect("missing operator SID");
+        assert!(sid.starts_with("S-1-"));
+        let ctx = install_context("outpostd.exe".into(), service)?;
+        assert_eq!(ctx.args, ["--service", sid.as_str()]);
+        Ok(())
+    }
 
     #[test]
     fn registration_supports_zero_arg_and_detected_operator() -> Result<()> {

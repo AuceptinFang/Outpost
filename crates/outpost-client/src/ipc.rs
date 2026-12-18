@@ -64,22 +64,27 @@ fn name(user_dir: Option<&Path>) -> Result<Name<'static>> {
 }
 
 #[cfg(windows)]
-pub(crate) fn descriptor(
-    service: Option<&Service>,
-) -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
-    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
-    use widestring::U16CString;
-    let acl = match service {
+fn pipe_acl(service: Option<&Service>) -> String {
+    match service {
         Some(Service {
             operator: Some(sid),
         }) => {
             format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
         }
-        Some(Service { operator: None }) => "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)".to_owned(),
+        // Existing installations with only --service have no trusted operator SID.
+        Some(Service { operator: None }) => "D:P(A;;GA;;;SY)(A;;GA;;;BA)".to_owned(),
         None => "D:P(A;;GA;;;SY)(A;;GA;;;OW)".to_owned(),
-    };
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn descriptor(
+    service: Option<&Service>,
+) -> Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    use widestring::U16CString;
     Ok(SecurityDescriptor::deserialize(&U16CString::from_str(
-        acl,
+        pipe_acl(service),
     )?)?)
 }
 
@@ -213,6 +218,21 @@ pub async fn receive<T: DeserializeOwned>(
 mod tests {
     use super::*;
     use crate::Command;
+
+    #[cfg(windows)]
+    #[test]
+    fn system_pipe_grants_access_only_to_admins_system_and_configured_operator() -> Result<()> {
+        let legacy = Service::parse(None)?;
+        descriptor(Some(&legacy))?;
+        assert_eq!(pipe_acl(Some(&legacy)), "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
+        let sid = "S-1-5-21-100-200-300-1001";
+        let service = Service::parse(Some(sid))?;
+        assert_eq!(
+            pipe_acl(Some(&service)),
+            format!("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;{sid})")
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn local_transport_round_trip_and_bounds() -> Result<()> {

@@ -186,7 +186,11 @@ impl Daemon {
             "设备名应包含 1 至 64 个字符"
         );
         let mut device = Device {
-            operator: self.service.as_ref().and_then(|s| s.operator.clone()),
+            operator: self
+                .service
+                .as_ref()
+                .and_then(|s| s.operator.as_ref())
+                .cloned(),
             server,
             name,
             secret: StaticSecret::random_from_rng(OsRng).to_bytes(),
@@ -585,7 +589,7 @@ mod tests {
         let state = tempfile::tempdir()?;
         let config = Service::parse(Some(OPERATOR))?;
         let device = Device {
-            operator: config.operator.clone(),
+            operator: config.operator.as_ref().cloned(),
             server: "https://console.example".into(),
             name: "test-device".into(),
             secret: [1; 32],
