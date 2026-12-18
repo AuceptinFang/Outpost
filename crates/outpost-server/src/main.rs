@@ -26,7 +26,9 @@ async fn main() -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let auth = auth::Auth::load(pool.clone(), listener.local_addr()?.port()).await?;
     let targets = audit::start(&pool, &dir.join("outpost.sqlite3"))?;
-    let changes = tokio::sync::broadcast::Sender::new(128);
+    let changes = devices::Changes::new(2048);
+    changes.start(pool.clone());
+    let shutdown = changes.clone();
     let api = console::router().route("/api/v1/overview", get(overview));
     let mut app = auth.protect(api);
     if auth.oidc_enabled() {
@@ -46,9 +48,10 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let _ = tokio::signal::ctrl_c().await;
-            let _ = changes.send(devices::Change::Shutdown);
+            shutdown.send(devices::Change::Shutdown);
         })
         .await?;
+    changes.flush(&pool, true).await?;
     pool.close().await;
     Ok(())
 }

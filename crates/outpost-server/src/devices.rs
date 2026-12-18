@@ -27,17 +27,8 @@ use outpost_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
-use std::time::Duration;
-use tokio::sync::broadcast;
-
-#[derive(Clone, Copy, Debug)]
-pub enum Change {
-    User(i64),
-    Device(i64),
-    Settings,
-    Shutdown,
-}
-pub type Changes = broadcast::Sender<Change>;
+mod streams;
+pub use streams::{Change, Changes};
 
 pub fn console_routes() -> Router<SqlitePool> {
     Router::new()
@@ -310,7 +301,7 @@ async fn logout(
     Ok(StatusCode::NO_CONTENT)
 }
 async fn pause(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<StatusCode> {
-    sqlx::query("UPDATE devices SET online_until=NULL WHERE token_digest=?")
+    sqlx::query("UPDATE devices SET online_until=NULL,last_seen_at=unixepoch() WHERE token_digest=? AND online_until IS NOT NULL")
         .bind(bearer(&headers)?)
         .execute(&pool)
         .await?;
@@ -327,6 +318,7 @@ struct SyncRow {
     revision: i64,
     policy_revision: i64,
     server_time: i64,
+    online_until: Option<i64>,
 }
 
 impl SyncRow {
@@ -337,18 +329,18 @@ impl SyncRow {
 
 async fn lookup(conn: &mut SqliteConnection, token: &[u8]) -> Api<Option<SyncRow>> {
     Ok(sqlx::query_as(
-        "SELECT d.id AS device_id,d.user_id,u.subject,u.policy_revision,s.revision,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
+        "SELECT d.id AS device_id,d.user_id,u.subject,u.policy_revision,s.gateway_revision AS revision,d.online_until,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
         FROM devices d JOIN users u ON d.user_id=u.id JOIN auth_mode m ON m.issuer=u.issuer
         JOIN console_settings s ON s.id=1 WHERE d.token_digest=? AND d.revoked_at IS NULL AND u.disabled_at IS NULL")
         .bind(token).fetch_optional(conn).await?)
 }
 
-const ONLINE_SECONDS: i64 = (KEEPALIVE_SECONDS * 2 + 5) as i64;
+pub const ONLINE_SECONDS: i64 = (KEEPALIVE_SECONDS * 2 + 5) as i64;
 
 struct Subscription {
     pool: SqlitePool,
     token: Vec<u8>,
-    events: broadcast::Receiver<Change>,
+    events: streams::ListenerGuard,
 }
 
 impl Subscription {
@@ -356,39 +348,10 @@ impl Subscription {
         let mut conn = self.pool.acquire().await?;
         let device = lookup(&mut conn, &self.token)
             .await?
+            .filter(|row| row.online_until.is_some())
             .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))?;
-        // A late heartbeat must never undo pause, logout or revocation.
-        let renewed = sqlx::query(
-            "UPDATE devices SET last_seen_at=unixepoch(),online_until=unixepoch()+?
-             WHERE id=? AND token_digest=? AND revoked_at IS NULL AND online_until IS NOT NULL",
-        )
-        .bind(ONLINE_SECONDS)
-        .bind(device.device_id)
-        .bind(&self.token)
-        .execute(&mut *conn)
-        .await?;
-        if renewed.rows_affected() != 1 {
-            return Err(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"));
-        }
+        self.events.touch(device.server_time);
         Ok(device)
-    }
-
-    // Waiting holds no SQLite connection. Check the version on every heartbeat
-    // as well, covering missed notifications and writes by another process.
-    async fn next(&mut self, device: &SyncRow) -> Option<()> {
-        let wait = async {
-            loop {
-                match self.events.recv().await {
-                    Ok(Change::User(id)) if id != device.user_id => continue,
-                    Ok(Change::Device(id)) if id != device.device_id => continue,
-                    Ok(Change::Shutdown) | Err(broadcast::error::RecvError::Closed) => return None,
-                    _ => return Some(()),
-                }
-            }
-        };
-        tokio::time::timeout(Duration::from_secs(KEEPALIVE_SECONDS), wait)
-            .await
-            .unwrap_or(Some(()))
     }
 }
 
@@ -397,18 +360,26 @@ async fn watch(
     Extension(changes): Extension<Changes>,
     headers: HeaderMap,
 ) -> Api<Response> {
-    // Subscribe before reading the initial version so a simultaneous commit
-    // is reflected in either the first frame or a subsequent notification.
+    let token = bearer(&headers)?;
+    let slot = changes.reserve()?;
+    let device = {
+        let mut conn = pool.acquire().await?;
+        lookup(&mut conn, &token)
+            .await?
+            .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))?
+    };
+    let events = changes.subscribe(slot, device.device_id, device.user_id)?;
     let sub = Subscription {
         pool,
-        token: bearer(&headers)?,
-        events: changes.subscribe(),
+        token,
+        events,
     };
+    // Read again after registration to close the lookup/subscribe race.
     let device = sub.renew().await?;
     let initial = Event::default().data(device.version());
     let updates = stream::unfold(Some((sub, device)), |state| async move {
         let (mut sub, previous) = state?;
-        sub.next(&previous).await?;
+        sub.events.next().await?;
         let current = match sub.renew().await {
             Ok(row) => row,
             Err(Error(StatusCode::UNAUTHORIZED, _)) => {
@@ -429,7 +400,11 @@ async fn watch(
     Ok(([("x-accel-buffering", "no")], Sse::new(events)).into_response())
 }
 
-async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Response> {
+async fn sync(
+    State(pool): State<SqlitePool>,
+    Extension(changes): Extension<Changes>,
+    headers: HeaderMap,
+) -> Api<Response> {
     let token = bearer(&headers)?;
     let mut tx = pool.begin().await?;
     let device = lookup(&mut tx, &token).await?;
@@ -446,18 +421,25 @@ async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Respons
     };
     let scopes = scopes(&mut tx, d.user_id, d.server_time).await?;
     tx.commit().await?;
-    // Avoid upgrading a stale WAL read transaction. A concurrent revocation wins.
-    let result = sqlx::query(
-        "UPDATE devices SET last_seen_at=unixepoch(),online_until=unixepoch()+?
+    // Policy downloads on a live stream need no additional disk write.
+    if d.online_until.is_none()
+        || !changes
+            .seen(d.device_id)
+            .is_some_and(|seen| seen + ONLINE_SECONDS > d.server_time)
+    {
+        // Avoid upgrading a stale WAL read transaction. A concurrent revocation wins.
+        let result = sqlx::query(
+            "UPDATE devices SET last_seen_at=unixepoch(),online_until=unixepoch()+?
         WHERE id=? AND token_digest=? AND revoked_at IS NULL",
-    )
-    .bind(ONLINE_SECONDS)
-    .bind(d.device_id)
-    .bind(token)
-    .execute(&pool)
-    .await?;
-    if result.rows_affected() != 1 {
-        return Err(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"));
+        )
+        .bind(ONLINE_SECONDS)
+        .bind(d.device_id)
+        .bind(token)
+        .execute(&pool)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"));
+        }
     }
     Ok((
         [(POLICY_VERSION, d.version())],
@@ -642,7 +624,14 @@ mod tests {
         let changes = Changes::new(8);
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-        let synced = sync(State(db.clone()), headers.clone()).await.ok().unwrap();
+        let synced = sync(
+            State(db.clone()),
+            Extension(changes.clone()),
+            headers.clone(),
+        )
+        .await
+        .ok()
+        .unwrap();
         assert_eq!(synced.headers()[POLICY_VERSION], "1-0");
         let subscribe = || {
             watch(
@@ -659,10 +648,35 @@ mod tests {
         assert_eq!(response.headers()["x-accel-buffering"], "no");
         let mut stream = response.into_body().into_data_stream();
         assert_eq!(stream.next().await.unwrap()?, "data: 1-0\n\n");
-        changes.send(Change::User(2))?;
-        changes.send(Change::Device(2))?;
-        changes.send(Change::Shutdown)?;
-        assert!(stream.next().await.is_none());
+        assert_eq!(changes.send(Change::User(2)), 0);
+        assert_eq!(changes.send(Change::Device(2)), 0);
+        assert!(matches!(
+            subscribe().await,
+            Err(Error(StatusCode::TOO_MANY_REQUESTS, _))
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), stream.next())
+                .await
+                .is_err()
+        );
+        // A read-only heartbeat and a sync on this stream must not need the writer lock.
+        let writer = db.begin_with("BEGIN IMMEDIATE").await?;
+        assert_eq!(changes.send(Change::User(1)), 1);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            assert!(stream.next().await.unwrap().unwrap().starts_with(b":"));
+            assert!(
+                sync(
+                    State(db.clone()),
+                    Extension(changes.clone()),
+                    headers.clone()
+                )
+                .await
+                .is_ok()
+            );
+        })
+        .await?;
+        writer.rollback().await?;
+        drop(stream);
 
         // No in-memory notification survives a disconnect. Even a submit and
         // revoke in the same second must invalidate the old snapshot.
@@ -671,7 +685,14 @@ mod tests {
              VALUES(1,'test','v1',0,0,60);
              UPDATE applications SET invalidated_at=0 WHERE id=1;",
         ).execute(&db).await?;
-        let current = sync(State(db.clone()), headers.clone()).await.ok().unwrap();
+        let current = sync(
+            State(db.clone()),
+            Extension(changes.clone()),
+            headers.clone(),
+        )
+        .await
+        .ok()
+        .unwrap();
         assert_eq!(current.headers()[POLICY_VERSION], "1-2");
         let mut stream = subscribe()
             .await
@@ -683,7 +704,7 @@ mod tests {
         sqlx::query("UPDATE users SET disabled_at=unixepoch()")
             .execute(&db)
             .await?;
-        changes.send(Change::User(1))?;
+        changes.send(Change::User(1));
         assert_eq!(stream.next().await.unwrap()?, "data: revoked\n\n");
         assert!(stream.next().await.is_none());
         assert!(matches!(

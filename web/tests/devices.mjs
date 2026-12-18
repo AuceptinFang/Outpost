@@ -163,6 +163,22 @@ export async function testDevices({
     assert(stream.headersSent);
     const online = (await snapshot(alice)).devices[0];
     assert(online.online && online.last_seen_at > seen);
+    const currentSettings = (await snapshot(admin)).settings;
+    assert.equal(
+      (
+        await settings({
+          ...currentSettings,
+          audit_minutes: currentSettings.audit_minutes === 20 ? 15 : 20,
+        })
+      ).status,
+      204,
+    );
+    await delay(1100);
+    assert.equal(
+      syncs,
+      initialSyncs,
+      "console-only settings must not resync devices",
+    );
     const submittedAt = performance.now();
     const report = await request("/api/v1/applications", alice, "POST", {
       targets: "192.0.2.128/25",

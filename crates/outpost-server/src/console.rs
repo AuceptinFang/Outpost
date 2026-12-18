@@ -275,6 +275,13 @@ async fn update_settings(
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
+    let gateway_changed: bool = sqlx::query_scalar(
+        "SELECT gateway_endpoint<>? OR gateway_public_key<>? FROM console_settings WHERE id=1",
+    )
+    .bind(&s.gateway_endpoint)
+    .bind(&s.gateway_public_key)
+    .fetch_one(&mut *tx)
+    .await?;
     let changed = sqlx::query(
         "UPDATE console_settings SET max_hours=?, default_hours=?, audit_minutes=?,
             enrollment_open=?, gateway_endpoint=?, gateway_public_key=?,
@@ -298,7 +305,9 @@ async fn update_settings(
             .await?;
     }
     let status = finish(tx, actor, "settings", s.revision + 1).await?;
-    let _ = changes.send(Change::Settings);
+    if gateway_changed {
+        changes.send(Change::Settings);
+    }
     Ok(status)
 }
 
