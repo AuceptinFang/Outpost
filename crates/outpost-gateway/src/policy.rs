@@ -7,6 +7,7 @@ use sqlx::SqliteConnection;
 use std::{
     collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,7 +52,7 @@ impl Reports {
 pub struct PolicySnapshot {
     pub audit_window: Option<std::num::NonZeroU32>,
     devices: HashMap<i64, ActiveDevice>,
-    reports: HashMap<i64, Reports>,
+    reports: HashMap<i64, Arc<Reports>>,
 }
 
 impl PolicySnapshot {
@@ -104,7 +105,7 @@ impl PolicySnapshot {
 
         Self {
             devices,
-            reports,
+            reports: reports.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
             audit_window,
         }
     }
@@ -181,5 +182,55 @@ impl PolicySnapshot {
                 expires_at: r.expires_at,
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use outpost_audit::policy::TargetRow;
+
+    #[test]
+    fn scoped_user_update_shares_unrelated_users_reports_without_cloning() {
+        let range = |ip: Ipv4Addr| Range::host(IpAddr::V4(ip)).first_bytes().to_vec();
+        let mut master = PolicySnapshot::from_policy(GatewayPolicy {
+            device_rows: vec![],
+            target_rows: vec![
+                TargetRow {
+                    application_id: 1,
+                    user_id: 1,
+                    expires_at: 100,
+                    invalidated_at: None,
+                    network: range(Ipv4Addr::new(192, 0, 2, 1)),
+                    prefix: 128,
+                },
+                TargetRow {
+                    application_id: 2,
+                    user_id: 2,
+                    expires_at: 100,
+                    invalidated_at: None,
+                    network: range(Ipv4Addr::new(198, 51, 100, 1)),
+                    prefix: 128,
+                },
+            ],
+            audit_window: None,
+        });
+        let user2_before = master.reports[&2].clone();
+        let delta = PolicySnapshot::from_policy(GatewayPolicy {
+            device_rows: vec![],
+            target_rows: vec![TargetRow {
+                application_id: 3,
+                user_id: 1,
+                expires_at: 200,
+                invalidated_at: None,
+                network: range(Ipv4Addr::new(203, 0, 113, 1)),
+                prefix: 128,
+            }],
+            audit_window: None,
+        });
+        let _retired = master.replace(Scope::User(1), delta);
+        let cloned = master.clone();
+        assert!(Arc::ptr_eq(&user2_before, &cloned.reports[&2]));
+        assert!(!Arc::ptr_eq(&cloned.reports[&1], &user2_before));
     }
 }

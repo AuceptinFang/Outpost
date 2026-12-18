@@ -14,7 +14,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-const RETRY: Duration = Duration::from_secs(2);
+const ACK_TIMEOUT: Duration = Duration::from_secs(30);
 const HEARTBEAT: Duration = Duration::from_secs(10);
 
 pub(super) async fn serve(
@@ -56,41 +56,19 @@ pub(super) async fn serve(
     loop {
         version += 1;
         let policy = GatewayPolicy::load_scope(&mut db, scope).await?;
-        // Keep exactly this version until ACK, including across lost ACKs.
-        let mut frames = Vec::new();
+        // Stream each frame once over the reliable local socket, then wait for ACK.
         for frame in policy.frames(version, scope) {
             let data = serde_json::to_vec(&frame)?;
             ensure!(data.len() <= MAX_POLICY_BYTES, "large policy frame");
-            frames.push(data);
+            timeout(ACK_TIMEOUT, async {
+                write.write_u32(data.len() as u32).await?;
+                write.write_all(&data).await
+            })
+            .await??;
             tokio::task::yield_now().await;
         }
-        {
-            let ack = async {
-                loop {
-                    let received = read_ack(&mut read).await?;
-                    ensure!(received <= version, "future policy ACK");
-                    if received == version {
-                        return Ok::<_, anyhow::Error>(());
-                    }
-                }
-            };
-            tokio::pin!(ack);
-            loop {
-                for frame in &frames {
-                    timeout(Duration::from_secs(30), async {
-                        write.write_u32(frame.len() as u32).await?;
-                        write.write_all(frame).await
-                    })
-                    .await??;
-                }
-                // Poll the same read future after a timeout to preserve partial ACKs.
-                if let Ok(result) = timeout(RETRY, &mut ack).await {
-                    result?;
-                    break;
-                }
-            }
-        }
-        drop(frames);
+        let received = timeout(ACK_TIMEOUT, read_ack(&mut read)).await??;
+        ensure!(received == version, "unexpected policy ACK");
         if let Some(next) = initial.next() {
             scope = next;
             continue;
@@ -109,8 +87,7 @@ pub(super) async fn serve(
                 },
                 data = read.fill_buf() => {
                     if data?.is_empty() { return Ok(()); }
-                    // A late ACK for a retry can arrive after the original.
-                    ensure!(read_ack(&mut read).await? <= version, "future policy ACK");
+                    anyhow::bail!("unexpected policy message");
                 }
                 _ = sleep(HEARTBEAT) => break Scope::Heartbeat,
             }
@@ -188,7 +165,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retry_lag_and_scoped_updates() -> Result<()> {
+    async fn lag_and_scoped_updates_without_duplicate_flood() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let pool = crate::db::open(&dir.path().join("db")).await?;
         sqlx::raw_sql("INSERT INTO users(id,issuer,subject) VALUES(1,'lab','a'),(2,'lab','b');
@@ -209,7 +186,12 @@ mod tests {
             for _ in 0..3 {
                 changes.send(Change::Settings)?;
             }
-            read(&mut socket, 1, Scope::Full).await?;
+            // No duplicate frame is sent while waiting for ACK.
+            assert!(
+                timeout(Duration::from_millis(200), socket.read_u32())
+                    .await
+                    .is_err()
+            );
             ack(&mut socket, 1).await?;
             read(&mut socket, 2, Scope::Full).await?;
             ack(&mut socket, 2).await?;
