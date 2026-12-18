@@ -1,26 +1,37 @@
 //! Resident WireGuard gateway daemon (`outpost-gateway serve` & `public-key`).
 //! Opens one TUN interface for the tunnel pool, enforces per-packet policy in
-//! memory using read-only SQLite snapshots, and relies on OS IPv4 forwarding/NAT.
+//! memory using policy snapshots, and relies on OS IPv4 forwarding/NAT.
+mod forward;
+mod sockets;
+
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use outpost_gateway::{
     policy::PolicySnapshot,
-    router::{GatewayEngine, RouterAction},
+    router::{GatewayEngine, LANES, Route, RouterAction},
 };
 use outpost_protocol::device::{GATEWAY_TUNNEL_IP, TUNNEL_MTU, TUNNEL_PREFIX};
 use rand_core::OsRng;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
+    collections::HashMap,
     fs,
-    io::ErrorKind,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::UdpSocket, sync::mpsc, time};
+use tokio::{
+    net::UdpSocket,
+    sync::{broadcast, mpsc},
+    task::JoinSet,
+    time,
+};
 use tun_rs::{DeviceBuilder, InterruptEvent};
 
 const POLICY_REFRESH: Duration = Duration::from_secs(1);
@@ -135,6 +146,7 @@ struct ServeArgs {
     key: PathBuf,
     listen: SocketAddr,
     tun_name: String,
+    workers: usize,
     // Read only by the Linux NAT setup.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     nat_out: Option<String>,
@@ -150,7 +162,18 @@ fn settings(var: &dyn Fn(&str) -> Option<String>, routes: &str, linux: bool) -> 
         )?),
         None => None,
     };
+    let workers = match var("OUTPOST_GATEWAY_WORKERS") {
+        Some(value) => value.parse().context("invalid OUTPOST_GATEWAY_WORKERS")?,
+        None => thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16),
+    };
+    ensure!(
+        (1..=LANES).contains(&workers),
+        "OUTPOST_GATEWAY_WORKERS must be 1..={LANES}"
+    );
     Ok(ServeArgs {
+        workers,
         db: var("OUTPOST_GATEWAY_DB")
             .unwrap_or_else(|| DEFAULT_DB.into())
             .into(),
@@ -236,23 +259,112 @@ impl Drop for NatGuard {
     }
 }
 
-async fn refresh_policy(engine: &mut GatewayEngine, db: &mut SqliteConnection) -> Result<()> {
-    match PolicySnapshot::load(db).await {
-        Ok(snapshot) => engine.sync_policy(snapshot),
-        Err(err) => {
-            // A failed read may hide a revocation. Discard the sessions as well as the rules.
-            engine.sync_policy(PolicySnapshot::default());
-            return Err(err.into());
+enum PolicySource {
+    Local(SqliteConnection),
+    Socket(PathBuf),
+}
+
+impl PolicySource {
+    async fn load(&mut self) -> Result<PolicySnapshot> {
+        use outpost_audit::policy::{GatewayPolicy, MAX_POLICY_BYTES};
+        use tokio::{io::AsyncReadExt, net::UnixStream};
+        match self {
+            Self::Local(db) => Ok(PolicySnapshot::load(db).await?),
+            Self::Socket(path) => {
+                // A missing, partial or stalled response cannot extend a grant.
+                let data = time::timeout(POLICY_REFRESH, async {
+                    let mut stream = UnixStream::connect(path).await?;
+                    let len = stream.read_u32().await? as usize;
+                    ensure!(len <= MAX_POLICY_BYTES, "policy exceeds frame limit");
+                    let mut data = vec![0; len];
+                    stream.read_exact(&mut data).await?;
+                    Ok::<_, anyhow::Error>(data)
+                })
+                .await??;
+                let policy: GatewayPolicy = serde_json::from_slice(&data)?;
+                Ok(PolicySnapshot::from_policy(policy))
+            }
         }
     }
-    Ok(())
+}
+
+fn device_routes(update: &forward::Update) -> HashMap<[u8; 32], usize> {
+    update
+        .snapshot
+        .devices()
+        .filter_map(|d| Some((d.public_key, update.lanes.get(d.device_id)?)))
+        .collect()
+}
+
+// Bound the age of a snapshot even if the worker stalls outside async I/O.
+const POLICY_MAX_AGE: Duration = Duration::from_secs(2);
+
+struct PolicyUpdate {
+    started: time::Instant,
+    snapshot: Result<PolicySnapshot>,
+}
+
+impl PolicyUpdate {
+    fn prepare(
+        self,
+        previous: Option<&forward::Lanes>,
+        workers: usize,
+    ) -> (forward::Update, Result<()>) {
+        // Always publish failures too. Missing a revocation must drop sessions
+        // even when the next successful snapshot contains the same keys.
+        let (snapshot, result) = match self.snapshot {
+            Ok(snapshot) => (snapshot, Ok(())),
+            Err(e) => (PolicySnapshot::default(), Err(e)),
+        };
+        (
+            forward::Update::new(self.started, snapshot, previous, workers),
+            result,
+        )
+    }
+}
+
+fn policy_worker(mut source: PolicySource) -> Result<mpsc::Receiver<PolicyUpdate>> {
+    // Keep failures ordered with successful loads: a watch channel could
+    // coalesce a failure and recovery, leaving old WireGuard sessions alive.
+    let (tx, rx) = mpsc::channel(1);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    thread::Builder::new()
+        .name("gateway-policy".into())
+        .spawn(move || {
+            runtime.block_on(async move {
+                let mut ticks =
+                    time::interval_at(time::Instant::now() + POLICY_REFRESH, POLICY_REFRESH);
+                ticks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = tx.closed() => break,
+                        _ = ticks.tick() => (),
+                    }
+                    let started = time::Instant::now();
+                    let snapshot = tokio::select! {
+                        _ = tx.closed() => break,
+                        result = time::timeout(POLICY_REFRESH, source.load()) =>
+                            result.context("policy refresh timed out").and_then(|r| r),
+                    };
+                    if tx.send(PolicyUpdate { started, snapshot }).await.is_err() {
+                        break;
+                    }
+                }
+                if let PolicySource::Local(db) = source {
+                    let _ = db.close().await;
+                }
+            });
+        })?;
+    Ok(rx)
 }
 
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<()> {
     ensure!(
         args.is_empty(),
-        "usage: outpost-gateway serve (configure with OUTPOST_GATEWAY_DB, _KEY, _LISTEN, _TUN, _NAT_OUT)"
+        "usage: outpost-gateway serve (configure with OUTPOST_GATEWAY_DB, _KEY, _LISTEN, _TUN, _NAT_OUT, _WORKERS)"
     );
     let linux = cfg!(target_os = "linux");
     let routes = if linux {
@@ -268,17 +380,37 @@ pub async fn run(args: &[String]) -> Result<()> {
         "IPv4 forwarding is off; the installer enables it in /etc/sysctl.d/90-outpost-gateway.conf"
     );
 
-    let options = SqliteConnectOptions::new()
-        .filename(&cfg.db)
-        .create_if_missing(false)
-        .read_only(true)
-        .busy_timeout(Duration::from_millis(500));
-    let mut db = SqliteConnection::connect_with(&options)
-        .await
-        .with_context(|| format!("open SQLite database {}", cfg.db.display()))?;
-
-    let mut engine = GatewayEngine::new(secret);
-    refresh_policy(&mut engine, &mut db).await?;
+    let (mut source, audit_path) = if let Some(dir) = var("OUTPOST_GATEWAY_SOCKET_DIR") {
+        let dir = PathBuf::from(dir);
+        ensure!(
+            dir.is_absolute(),
+            "gateway socket directory must be absolute"
+        );
+        (
+            PolicySource::Socket(dir.join("outpost.policy.sock")),
+            dir.join("outpost.audit.sock"),
+        )
+    } else {
+        let options = SqliteConnectOptions::new()
+            .filename(&cfg.db)
+            .create_if_missing(false)
+            .read_only(true)
+            .busy_timeout(Duration::from_millis(500));
+        let db = SqliteConnection::connect_with(&options)
+            .await
+            .with_context(|| format!("open SQLite database {}", cfg.db.display()))?;
+        (PolicySource::Local(db), cfg.db.with_extension("audit.sock"))
+    };
+    let ingress = GatewayEngine::new(secret.clone());
+    let initial = forward::Update::new(
+        time::Instant::now(),
+        source.load().await?,
+        None,
+        cfg.workers,
+    );
+    let mut by_key = device_routes(&initial);
+    let (routes_tx, routes_rx) = tokio::sync::watch::channel(initial.lanes.clone());
+    let mut updates = policy_worker(source)?;
 
     let mut builder = DeviceBuilder::new()
         .ipv4(GATEWAY_TUNNEL_IP, TUNNEL_PREFIX, None)
@@ -288,52 +420,77 @@ pub async fn run(args: &[String]) -> Result<()> {
         builder = builder.name(&cfg.tun_name);
     }
     let tun = Arc::new(builder.build_sync().context("create gateway TUN device")?);
+    tun.set_nonblocking(true).context("set TUN nonblocking")?;
     let tun_name = tun.name().unwrap_or_else(|_| cfg.tun_name.clone());
     let interrupt = Arc::new(InterruptEvent::new()?);
     #[cfg(target_os = "linux")]
     let _nat = NatGuard::setup(cfg.nat_out.as_deref())?;
 
-    let udp = UdpSocket::bind(cfg.listen)
-        .await
-        .with_context(|| format!("bind UDP {}", cfg.listen))?;
+    let sockets = sockets::open(cfg.listen)?;
+    let udp = UdpSocket::from_std(sockets.control.try_clone()?)?;
+    let mut tasks = JoinSet::new();
+    // Ordered fanout. A worker that falls behind discards its sessions.
+    let (policies, _) = broadcast::channel::<forward::Update>(2);
+    let mut queues = Vec::with_capacity(LANES);
+    let mut workers = Vec::new();
+    for id in 0..cfg.workers {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let sender = sockets.lanes[id]
+            .as_ref()
+            .unwrap_or(&sockets.control)
+            .try_clone()?;
+        workers.push((
+            runtime,
+            forward::Worker {
+                id,
+                count: cfg.workers,
+                engine: GatewayEngine::new(secret.clone()),
+                lanes: Vec::new(),
+                tun: tun.clone(),
+                udp: sender,
+                audit: crate::audit::Reporter::start(&audit_path),
+                failures: forward::Failures::default(),
+            },
+        ));
+    }
+    for (i, socket) in sockets.lanes.into_iter().enumerate() {
+        let (runtime, worker) = &mut workers[i % cfg.workers];
+        let _entered = runtime.enter();
+        let (tx, lane) = forward::channel(socket)?;
+        queues.push(tx);
+        worker.lanes.push(lane);
+    }
+    for (runtime, worker) in workers {
+        let rx = policies.subscribe();
+        tasks.spawn_blocking(move || runtime.block_on(worker.run(rx)));
+    }
+    let _ = policies.send(initial);
+    let tun_drops = Arc::new(AtomicU64::new(0));
+    let reader_drops = tun_drops.clone();
+    let reader_int = interrupt.clone();
+    let reader_queues = queues.clone();
+    tasks.spawn_blocking(move || {
+        forward::read_tun(tun, reader_int, reader_queues, reader_drops, routes_rx)
+    });
 
     println!(
-        "outpost-gateway listening on {} (tun {}, {}/{}, public_key={}, peers={})",
+        "outpost-gateway listening on {} (tun {}, {}/{}, public_key={}, peers={}, workers={}, lanes={})",
         udp.local_addr()?,
         tun_name,
         GATEWAY_TUNNEL_IP,
         TUNNEL_PREFIX,
-        STANDARD.encode(engine.public_key().as_bytes()),
-        engine.peer_count(),
+        STANDARD.encode(ingress.public_key().as_bytes()),
+        by_key.len(),
+        cfg.workers,
+        LANES,
     );
-
-    let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(256);
-    let reader_tun = tun.clone();
-    let reader_int = interrupt.clone();
-    let reader = thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        loop {
-            match reader_tun.recv_intr(&mut buf, &reader_int) {
-                Ok(n) if n > 0 => {
-                    if tun_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => break,
-                Err(e) if e.kind() == ErrorKind::Interrupted => break,
-                Err(_) => break,
-            }
-        }
-    });
-
-    let audit = crate::audit::Reporter::start(&cfg.db);
-    let mut audit_tick = time::interval(Duration::from_secs(5));
-    audit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut policy_tick = time::interval(POLICY_REFRESH);
-    policy_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let mut wg_tick = time::interval(TIMER_TICK);
-    wg_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
+    let mut limiter_tick = time::interval(Duration::from_secs(1));
+    limiter_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    let mut report = time::interval(Duration::from_secs(5));
+    let mut failures = forward::Failures::default();
+    let mut udp_drops = 0u64;
     let mut udp_buf = [0u8; 2048];
 
     let shutdown = async {
@@ -355,57 +512,81 @@ pub async fn run(args: &[String]) -> Result<()> {
     };
     tokio::pin!(shutdown);
 
-    loop {
+    let result = loop {
         tokio::select! {
             biased;
-            _ = &mut shutdown => break,
-            _ = policy_tick.tick() => {
-                engine.reset_rate_limiter();
-                if let Err(err) = refresh_policy(&mut engine, &mut db).await {
+            _ = &mut shutdown => break Ok(()),
+            stopped = tasks.join_next() => {
+                break match stopped {
+                    Some(Ok(Err(e))) => Err(e),
+                    Some(Err(e)) => Err(e.into()),
+                    _ => Err(anyhow::anyhow!("gateway forwarding thread stopped")),
+                };
+            }
+            update = updates.recv() => {
+                let Some(update) = update else {
+                    break Err(anyhow::anyhow!("policy worker stopped"));
+                };
+                let (next, status) = update.prepare(Some(&routes_tx.borrow()), cfg.workers);
+                if let Err(err) = status {
                     eprintln!("policy refresh failed, all peers removed: {err}");
                 }
+                by_key = device_routes(&next);
+                routes_tx.send_replace(next.lanes.clone());
+                let _ = policies.send(next);
             }
-            _ = audit_tick.tick() => audit.flush(&mut engine.audit),
-            _ = wg_tick.tick() => {
-                for (dst, pkt) in engine.tick_timers() {
-                    let _ = udp.send_to(&pkt, dst).await;
+            _ = limiter_tick.tick() => ingress.reset_rate_limiter(),
+            _ = report.tick() => {
+                let tun = tun_drops.swap(0, Ordering::Relaxed);
+                if tun != 0 || udp_drops != 0 {
+                    eprintln!("gateway queue drops: udp={udp_drops}, tun={tun}");
+                    udp_drops = 0;
                 }
+                failures.report("control");
             }
-            res = udp.recv_from(&mut udp_buf) => {
-                let Ok((n, src)) = res else { continue };
-                let now = now_unix();
-                for action in engine.handle_udp(src, &udp_buf[..n], now) {
-                    match action {
-                        RouterAction::SendUdp(dst, pkt) => {
-                            let _ = udp.send_to(&pkt, dst).await;
-                        }
-                        RouterAction::SendTun(pkt) => {
-                            let _ = tun.send(&pkt);
+            packet = udp.recv_from(&mut udp_buf) => {
+                let Ok((n, src)) = packet else { continue; };
+                match ingress.dispatch(src, &udp_buf[..n]) {
+                    Ok(packet) => {
+                        let lane = match packet.route() {
+                            Route::Initiator(key) => {
+                                let Some(&lane) = by_key.get(&key) else {continue};
+                                lane
+                            }
+                            Route::Receiver(idx) => idx as usize % LANES,
+                        };
+                        if queues[lane].try_send(forward::Packet::Udp(packet)).is_err() {
+                            udp_drops += 1;
                         }
                     }
-                }
-            }
-            maybe_pkt = tun_rx.recv() => {
-                let Some(pkt) = maybe_pkt else { break };
-                let now = now_unix();
-                if let Some((dst, enc)) = engine.handle_tun(&pkt, now) {
-                    let _ = udp.send_to(&enc, dst).await;
+                    Err(Some(RouterAction::SendUdp(dst, pkt))) => failures.udp(&sockets.control, dst, &pkt),
+                    _ => (),
                 }
             }
         }
-    }
-
+    };
+    drop(updates);
+    drop(policies);
     let _ = interrupt.trigger();
-    drop(tun_rx);
-    let _ = reader.join();
-    audit.shutdown(&mut engine.audit).await;
-    let _ = db.close().await;
-    Ok(())
+    while let Some(joined) = tasks.join_next().await {
+        joined??;
+    }
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_policy(engine: &mut GatewayEngine, update: Result<PolicySnapshot>) -> Result<()> {
+        let (next, result) = PolicyUpdate {
+            started: time::Instant::now(),
+            snapshot: update,
+        }
+        .prepare(None, 1);
+        next.install(engine, 0, 1);
+        result
+    }
 
     const ROUTES: &str =
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
@@ -472,6 +653,67 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         Ok(())
     }
 
+    #[test]
+    fn rejects_invalid_worker_counts() {
+        for count in ["0", "65", "abc"] {
+            assert!(
+                settings(
+                    &|name| (name == "OUTPOST_GATEWAY_WORKERS").then(|| count.to_owned()),
+                    ROUTES,
+                    true
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_policy_io_does_not_hold_up_packets_and_reports_failure() -> Result<()> {
+        use tokio::net::UnixListener;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("policy.sock");
+        let listener = UnixListener::bind(&path)?;
+        let mut updates = policy_worker(PolicySource::Socket(path))?;
+        let (_stalled, _) = time::timeout(Duration::from_secs(4), listener.accept()).await??;
+        assert!(matches!(
+            updates.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let update = time::timeout(Duration::from_secs(4), updates.recv())
+            .await?
+            .unwrap();
+        assert!(update.snapshot.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn socket_policy_and_truncated_refresh() -> Result<()> {
+        use tokio::{io::AsyncWriteExt, net::UnixListener};
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("policy.sock");
+        let listener = UnixListener::bind(&path)?;
+        let response = serde_json::to_vec(&serde_json::json!({
+            "device_rows":[{"id":1,"user_id":1,"public_key":vec![9;32]}],
+            "target_rows":[],"audit_window":1200
+        }))?;
+        let serve = tokio::spawn(async move {
+            for frame in [&response[..], &response[..2]] {
+                let (mut stream, _) = listener.accept().await?;
+                stream.write_u32(response.len() as u32).await?;
+                stream.write_all(frame).await?;
+            }
+            Ok::<_, std::io::Error>(())
+        });
+        let mut engine = GatewayEngine::new(StaticSecret::random_from_rng(OsRng));
+        let mut source = PolicySource::Socket(path);
+        apply_policy(&mut engine, source.load().await)?;
+        assert_eq!(engine.peer_count(), 1);
+        assert!(apply_policy(&mut engine, source.load().await).is_err());
+        assert_eq!(engine.peer_count(), 0);
+        serve.await??;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn failed_refresh_evicts_peers_and_recovery_respects_disablement() -> Result<()> {
         let mut db = SqliteConnection::connect("sqlite::memory:").await?;
@@ -486,23 +728,30 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         .execute(&mut db)
         .await?;
         let mut engine = GatewayEngine::new(StaticSecret::random_from_rng(OsRng));
-        refresh_policy(&mut engine, &mut db).await?;
+        let mut source = PolicySource::Local(db);
+        apply_policy(&mut engine, source.load().await)?;
         assert_eq!(engine.peer_count(), 2);
 
+        let PolicySource::Local(db) = &mut source else {
+            unreachable!()
+        };
         // Break the second query, after reading the active devices.
         sqlx::query("ALTER TABLE application_targets RENAME TO unavailable")
-            .execute(&mut db)
+            .execute(db)
             .await?;
-        assert!(refresh_policy(&mut engine, &mut db).await.is_err());
+        assert!(apply_policy(&mut engine, source.load().await).is_err());
         assert_eq!(engine.peer_count(), 0);
 
+        let PolicySource::Local(db) = &mut source else {
+            unreachable!()
+        };
         sqlx::raw_sql(
             "UPDATE users SET disabled_at=unixepoch() WHERE id=1;
              ALTER TABLE unavailable RENAME TO application_targets;",
         )
-        .execute(&mut db)
+        .execute(db)
         .await?;
-        refresh_policy(&mut engine, &mut db).await?;
+        apply_policy(&mut engine, source.load().await)?;
         assert_eq!(engine.peer_count(), 1);
         Ok(())
     }

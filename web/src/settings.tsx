@@ -9,8 +9,7 @@ import {
 import { type Settings, type Snapshot, useWrite } from "./api";
 import { Failure } from "./shared";
 
-type NumberField =
-  "audit_minutes" | "max_hours" | "default_hours" | "sync_seconds";
+type NumberField = "audit_minutes" | "max_hours" | "default_hours";
 
 export function Preferences({ data }: { data: Snapshot }) {
   const [draft, setDraft] = useState<Settings>();
@@ -30,7 +29,7 @@ export function Preferences({ data }: { data: Snapshot }) {
           value={current[key] || ""}
           required
           type="number"
-          min={key === "sync_seconds" ? 5 : 1}
+          min={1}
           max={max}
           disabled={write.isPending}
           onChange={(e) => {
@@ -38,11 +37,7 @@ export function Preferences({ data }: { data: Snapshot }) {
             setDraft({ ...current, [key]: Number(e.target.value) });
           }}
         />
-        {key === "sync_seconds"
-          ? "秒"
-          : key === "audit_minutes"
-            ? "分钟"
-            : "小时"}
+        {key === "audit_minutes" ? "分钟" : "小时"}
       </div>
     </div>
   );
@@ -61,7 +56,6 @@ export function Preferences({ data }: { data: Snapshot }) {
           {field("audit_minutes", "流量审计窗口", 1440)}
           {!data.viewer.local && (
             <>
-              {field("sync_seconds", "旧版客户端同步周期", 120)}
               <div className="flex items-center justify-between gap-4 py-4 text-sm">
                 <label htmlFor="enrollment_open" className="font-medium">
                   允许注册新设备

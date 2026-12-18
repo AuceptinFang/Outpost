@@ -39,6 +39,11 @@ try {
         path: fileURLToPath(new URL("../dist/" + file, import.meta.url)),
       });
     }
+    if (pathname === "/auth/login") {
+      assert.equal(req.url(), origin + "/auth/login");
+      viewer = { ...users[0], admin: false };
+      return route.fulfill({ status: 302, headers: { location: "/" } });
+    }
     assert.equal(req.headers()["x-outpost-console"], "1");
     if (pathname === "/auth/logout") {
       assert.equal(req.method(), "POST");
@@ -49,15 +54,18 @@ try {
     if (!viewer) return route.fulfill({ status: 401, body: "loginRequired" });
     if (viewer.disabled_at)
       return route.fulfill({ status: 403, body: "forbidden" });
+    if (pathname === "/api/v1/applications/1/revoke") {
+      assert.equal(req.method(), "POST");
+      assert.equal(viewer.admin, true);
+      assert.equal(report.invalidated_at, null);
+      report.invalidated_at = 300;
+      return route.fulfill({ status: 204 });
+    }
     if (pathname === "/api/v1/users/1/status") {
       assert.equal(req.method(), "PUT");
       assert.deepEqual(req.postDataJSON(), { disabled: true });
       users[0].disabled_at = 301;
       return route.fulfill({ status: 204 });
-    }
-    if (pathname === "/api/v1/agent-tokens") {
-      assert.equal(req.method(), "POST");
-      return route.fulfill({ json: { token: "op_test", expires_at: 29100 } });
     }
     assert.equal(pathname, "/api/v1/console");
     return route.fulfill({
@@ -69,7 +77,6 @@ try {
         settings: {
           max_hours: 24,
           default_hours: 12,
-          sync_seconds: 15,
           enrollment_open: true,
           gateway_endpoint: "",
           gateway_public_key: "",
@@ -115,7 +122,11 @@ try {
     assert.match(await page.getByRole("alert").textContent(), new RegExp(text));
     await fits();
   }
-  viewer = { ...users[0], admin: false };
+  // A stale link must not populate the user's form or grant consent.
+  await page.goto(origin + "/#/?draft=1&targets=192.0.2.2&accepted_version=v1");
+  await login.click();
+  await page.getByRole("heading", { name: "路由规则" }).waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 0);
   for (const route of ["settings", "users", "log", "reports", "audit"]) {
     await page.goto(origin + "/#/" + route);
     await page.waitForURL(origin + "/#/");
@@ -129,7 +140,6 @@ try {
     await page.keyboard.press("Escape");
     await page.locator("nav a").first().waitFor({ state: "detached" });
   }
-  // In login mode the copied prompt carries a freshly issued token.
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(origin + "/#/devices");
   await link("安装客户端").waitFor();
@@ -158,16 +168,16 @@ try {
     0,
   );
   assert.equal(await page.getByText("未配置出口").count(), 0);
-  await button("复制 AI 提示词").click();
-  await page.getByText("已复制（8 小时内有效）").waitFor();
-  const prompt = await page.evaluate(() => navigator.clipboard.readText());
-  assert(prompt.includes("'op_test'"), prompt);
-  assert(prompt.includes("Authorization: Bearer"), prompt);
-  assert(prompt.includes(origin + "/agent.md"), prompt);
-  assert(!prompt.includes("部署与升级"), prompt);
-  await page.goto(origin + "/#/");
+  assert.equal(await button("复制 AI 提示词").count(), 0);
+  await page.getByRole("link", { name: "新增路由规则" }).click();
+  await page.getByRole("dialog").waitFor();
+  assert.equal(await page.locator("[name=targets]").inputValue(), "");
+  assert(!(await page.getByRole("checkbox").isChecked()));
+  assert(await button("保存规则").isDisabled());
+  await button("取消").click();
   await button("查看当前账号").click();
   await page.getByText("普通用户").waitFor();
+  assert.equal(await button("作废全部口令").count(), 0);
   await button("关闭").click();
   await button("新增路由规则").waitFor();
   await button("192.0.2.0/24").click();
@@ -187,15 +197,7 @@ try {
   );
   await page.getByRole("heading", { name: "安装客户端" }).waitFor();
   await fits();
-  // An administrator's prompt adds deployment and the settings.
-  await page
-    .getByText("部署和升级服务端，在服务器上运行命令前先问你")
-    .waitFor();
-  await button("复制 AI 提示词").click();
-  await page.getByText("已复制（8 小时内有效）").waitFor();
-  const adminPrompt = await page.evaluate(() => navigator.clipboard.readText());
-  assert(adminPrompt.includes("「部署与升级」"), adminPrompt);
-  assert(adminPrompt.includes("修改控制台设置"), adminPrompt);
+  assert.equal(await page.getByText("交给 AI").count(), 0);
   await page.goto(origin + "/#/");
   await page.getByText("暂无路由规则").waitFor();
   assert.equal(await button("192.0.2.0/24").count(), 0);
@@ -204,7 +206,20 @@ try {
   await page.locator("nav a").first().waitFor({ state: "detached" });
   assert.equal(await button("新增路由规则").count(), 0);
   await button("192.0.2.0/24").click();
-  await button("关闭").waitFor();
+  await button("撤销规则").click();
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText(/alice.*192\.0\.2\.0/).waitFor();
+  await button("取消").click();
+  await button("关闭").click();
+  assert.equal(report.invalidated_at, null);
+  await button("撤销").click();
+  await dialog.getByText(/alice.*192\.0\.2\.0/).waitFor();
+  await fits();
+  await button("确认撤销").click();
+  await page.locator("tbody").getByText("已撤销").waitFor();
+  assert.equal(await button("撤销").count(), 0);
+  await button("192.0.2.0/24").click();
+  await dialog.getByText("撤销时间").waitFor();
   assert.equal(await button("撤销规则").count(), 0);
   await button("关闭").click();
   await fits();

@@ -34,6 +34,7 @@ jobs:
       - run: pnpm --dir web build
       - run: node web/tests/oidc.mjs
       - run: sh tests/installer.sh
+      - run: python3 -B tests/sls_config.py
       - run: rustup update stable --no-self-update
       - run: cargo +stable build --locked --workspace --all-features
       - run: cargo +stable test --locked --workspace --all-features

@@ -39,6 +39,18 @@ fn has_desktop_browser() -> bool {
     }
 }
 
+#[cfg(windows)]
+fn open_browser(url: &str) -> Result<()> {
+    use winsafe::{CoInitializeEx, HWND, co, prelude::*};
+
+    // Pass the entire URL to the registered handler. The query contains '&'.
+    let _com = CoInitializeEx(co::COINIT::APARTMENTTHREADED | co::COINIT::DISABLE_OLE1DDE)?;
+    HWND::NULL
+        .ShellExecute("open", url, None, None, co::SW::SHOWNORMAL)
+        .context("无法打开系统浏览器")
+}
+
+#[cfg(not(windows))]
 fn open_browser(url: &str) -> Result<()> {
     #[cfg(target_os = "macos")]
     let status = Process::new("/usr/bin/open")
@@ -54,18 +66,7 @@ fn open_browser(url: &str) -> Result<()> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()?;
-    #[cfg(target_os = "windows")]
-    let status = {
-        use std::os::windows::process::CommandExt;
-        Process::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(0x0800_0000)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()?
-    };
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let status = bail!("unsupported platform");
     ensure!(status.success(), "无法打开系统浏览器");
     Ok(())
@@ -98,7 +99,10 @@ fn parse_callback_query(request: &str, expected_state: &str) -> Option<String> {
     (state == Some(expected_state)).then(|| grant.to_owned())
 }
 
-async fn loopback_login(origin: &str) -> Result<Option<(String, String)>> {
+async fn loopback_login(
+    origin: &str,
+    launch: impl FnOnce(&str) -> Result<()>,
+) -> Result<Option<(String, String)>> {
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
     let port = listener.local_addr()?.port();
     let mut raw_state = [0u8; 24];
@@ -110,7 +114,7 @@ async fn loopback_login(origin: &str) -> Result<Option<(String, String)>> {
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let url = format!("{origin}/auth/cli?port={port}&state={state}&challenge={challenge}");
 
-    if open_browser(&url).is_err() {
+    if launch(&url).is_err() {
         return Ok(None);
     }
     println!("正在浏览器中完成登录，若未自动打开请访问:\n{url}");
@@ -244,15 +248,10 @@ fn print_status(s: Status) -> Result<()> {
     }
     if let Some(c) = s.config {
         println!(
-            "设备 #{}  {}   账号 {}   {}",
+            "设备 #{}  {}   账号 {}   策略变更时同步",
             c.device_id,
             s.name.unwrap_or_default(),
             c.subject.escape_debug(),
-            if s.policy_watch {
-                "策略变更时同步".to_owned()
-            } else {
-                format!("每 {} 秒同步", c.sync_seconds)
-            }
         );
         if let Some(gateway) = c.gateway {
             println!("出口地址  {}", gateway.endpoint);
@@ -360,7 +359,7 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
         let needs_registration = matches!(current.state.as_str(), "signed_out" | "revoked");
         if needs_registration && !no_browser && has_desktop_browser() {
             let origin = service::origin(raw_server)?;
-            if let Some((g, v)) = loopback_login(&origin).await? {
+            if let Some((g, v)) = loopback_login(&origin, open_browser).await? {
                 *raw_server = origin;
                 *grant = Some(g);
                 *verifier = Some(v);
@@ -409,6 +408,40 @@ pub async fn run(mut args: Vec<String>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn browser_receives_complete_login_url_and_can_return_grant() -> Result<()> {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let login = loopback_login("https://console.example", |url| {
+            send.send(reqwest::Url::parse(url)?).unwrap();
+            Ok(())
+        });
+        let grant = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-abc";
+        let browser = async {
+            let url = recv.await?;
+            assert_eq!(url.path(), "/auth/cli");
+            let query: std::collections::HashMap<_, _> = url.query_pairs().collect();
+            let port = query["port"].parse::<u16>()?;
+            let mut socket = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+            let request = format!(
+                "GET /callback?grant={grant}&state={} HTTP/1.1\r\n\r\n",
+                query["state"]
+            );
+            socket.write_all(request.as_bytes()).await?;
+            let mut response = String::new();
+            socket.read_to_string(&mut response).await?;
+            assert!(response.starts_with("HTTP/1.1 200"));
+            Ok::<_, anyhow::Error>(query["challenge"].to_string())
+        };
+        let (result, challenge) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::try_join!(login, browser)
+        })
+        .await??;
+        let (received, verifier) = result.unwrap();
+        assert_eq!(received, grant);
+        assert_eq!(challenge, URL_SAFE_NO_PAD.encode(Sha256::digest(verifier)));
+        Ok(())
+    }
 
     #[test]
     fn parses_valid_loopback_callback_and_rejects_mismatched_state() {

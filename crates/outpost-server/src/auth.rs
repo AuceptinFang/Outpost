@@ -1,4 +1,4 @@
-//! Authorization code + PKCE. Only opaque session handles go to the browser.
+//! Authorization code + PKCE. One-time browser login and opaque session handles.
 use anyhow::{Context, Result, ensure};
 use axum::{
     Router,
@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use axum_extra::extract::cookie::{Cookie, CookieJar, SameSite};
+use axum_extra::extract::cookie::{Cookie, CookieJar, Key, PrivateCookieJar, SameSite};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     env,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -34,12 +34,14 @@ type Client = CoreClient<
     EndpointMaybeSet,
     EndpointMaybeSet,
 >;
-const FLOW_TTL: u64 = 300;
+const FLOW_TTL: Duration = Duration::from_secs(300);
+const MAX_REPLAYS: usize = 8192;
 const CLI_GRANT_TTL: u64 = 60;
 const MAX_SESSION: i64 = 8 * 3600;
 const SESSION: &str = "outpost_session";
 const FLOW: &str = "outpost_login";
 
+#[derive(Serialize, Deserialize)]
 enum Landing {
     Home,
     Devices(Option<String>),
@@ -50,12 +52,47 @@ enum Landing {
     },
 }
 
-struct Pending {
-    landing: Landing,
-    start: Instant,
-    state: String,
+// The clock and encryption key have the same lifetime. Restarting invalidates
+// outstanding cookies, and a wall-clock adjustment cannot extend a login.
+#[derive(Serialize, Deserialize)]
+struct Flow {
+    expires: Duration,
+    state: CsrfToken,
     nonce: Nonce,
     verifier: PkceCodeVerifier,
+    landing: Landing,
+}
+
+impl Flow {
+    fn open(key: &Key, cookie: &Cookie<'static>, state: &str, now: Duration) -> Option<Self> {
+        if cookie.value().len() > 2048 {
+            return None;
+        }
+        let cookie = PrivateCookieJar::new(key.clone()).decrypt(cookie.clone())?;
+        let flow: Self = serde_json::from_str(cookie.value()).ok()?;
+        (flow.expires > now && flow.state.secret() == state).then_some(flow)
+    }
+}
+
+// Both parts of the key are authenticated. Sort by expiry, not callback
+// arrival order, so a late callback cannot displace a newer entry.
+#[derive(Default)]
+struct Replays(BTreeSet<(Duration, [u8; 32])>);
+
+impl Replays {
+    fn consume(&mut self, flow: &Flow, now: Duration) -> bool {
+        while self.0.first().is_some_and(|(expiry, _)| *expiry <= now) {
+            self.0.pop_first();
+        }
+        let id = Sha256::digest(flow.state.secret().as_bytes()).into();
+        if flow.expires <= now || !self.0.insert((flow.expires, id)) {
+            return false;
+        }
+        if self.0.len() > MAX_REPLAYS {
+            self.0.pop_first();
+        }
+        true
+    }
 }
 
 struct CliGrant {
@@ -70,7 +107,10 @@ struct Provider {
     admins: HashSet<String>,
     http: reqwest::Client,
     client: Client,
-    pending: Mutex<HashMap<String, Pending>>,
+    flow_key: Key,
+    started: Instant,
+    replays: Mutex<Replays>,
+    exchanges: tokio::sync::Semaphore,
     cli_grants: Mutex<HashMap<String, CliGrant>>,
 }
 
@@ -86,8 +126,6 @@ pub struct Viewer {
     pub subject: String,
     pub admin: bool,
     pub local: bool,
-    /// Signed in with an agent token rather than a browser session.
-    pub agent: bool,
 }
 
 fn env_value(key: &str) -> Result<Option<String>> {
@@ -208,7 +246,10 @@ impl Auth {
             admins,
             http,
             client,
-            pending: Mutex::new(HashMap::new()),
+            flow_key: Key::generate(),
+            started: Instant::now(),
+            replays: Mutex::default(),
+            exchanges: tokio::sync::Semaphore::new(16),
             cli_grants: Mutex::new(HashMap::new()),
         };
         Ok(Self {
@@ -301,7 +342,7 @@ async fn same_origin(State(auth): State<Auth>, req: Request, next: Next) -> Resp
     response
 }
 
-pub(crate) fn digest(token: &str) -> Vec<u8> {
+fn digest(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -311,42 +352,22 @@ async fn authenticate(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let bearer = req
+    // Console requests use the browser session. Never fall back to a cookie
+    // or local privileges when a deprecated bearer credential is presented.
+    if req
         .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_owned);
-    let viewer = if let (Some(p), Some(token)) = (&auth.provider, bearer) {
-        // An agent token acts as its owner, on route rules and, for an
-        // administrator, the settings. The role is checked on every request.
-        let row: Result<Option<(i64, String, Option<i64>)>, _> = sqlx::query_as(
-            "SELECT u.id,u.subject,u.disabled_at FROM agent_tokens t JOIN users u ON u.id=t.user_id
-             WHERE t.digest=? AND t.expires_at>unixepoch() AND u.issuer=?",
-        )
-        .bind(digest(&token))
-        .bind(&p.issuer)
-        .fetch_optional(&auth.pool)
-        .await;
-        match row {
-            Ok(Some((id, subject, None))) => {
-                let admin = p.admins.contains(&subject);
-                if !crate::agent::allowed(req.method(), req.uri().path(), admin) {
-                    return (StatusCode::FORBIDDEN, "forbidden").into_response();
-                }
-                Viewer {
-                    id: Some(id),
-                    admin,
-                    subject,
-                    local: false,
-                    agent: true,
-                }
-            }
-            Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
-            Ok(None) => return (StatusCode::UNAUTHORIZED, "tokenInvalid").into_response(),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    } else if let Some(p) = auth.provider {
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .any(|value| {
+            value
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"Bearer "))
+        })
+    {
+        return (StatusCode::UNAUTHORIZED, "loginRequired").into_response();
+    }
+    let viewer = if let Some(p) = auth.provider {
         let unauthorized = || (StatusCode::UNAUTHORIZED, "loginRequired").into_response();
         let Some(cookie) = jar.get(SESSION) else {
             return unauthorized();
@@ -361,7 +382,6 @@ async fn authenticate(
                 admin: p.admins.contains(&subject),
                 subject,
                 local: false,
-                agent: false,
             },
             Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
             Ok(None) => return unauthorized(),
@@ -373,7 +393,6 @@ async fn authenticate(
             admin: true,
             local: true,
             subject: "local".to_owned(),
-            agent: false,
         }
     };
     if !viewer.admin && req.uri().path() == "/api/v1/overview" {
@@ -413,7 +432,7 @@ fn valid_cli_token(raw: &str, min: usize, max: usize) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
 }
 
-fn start_oidc(p: &Provider, jar: CookieJar, landing: Landing) -> Response {
+fn start_oidc(p: &Provider, landing: Landing) -> Response {
     let (challenge, verifier) = PkceCodeChallenge::new_random_sha256();
     let (url, state, nonce) = p
         .client
@@ -424,24 +443,20 @@ fn start_oidc(p: &Provider, jar: CookieJar, landing: Landing) -> Response {
         )
         .set_pkce_challenge(challenge)
         .url();
-    let mut pending = p.pending.lock().expect("login cache");
-    pending.retain(|_, v| v.start.elapsed().as_secs() < FLOW_TTL);
-    if pending.len() >= 512 {
-        return StatusCode::TOO_MANY_REQUESTS.into_response();
-    }
-    let key = CsrfToken::new_random_len(32).secret().clone();
-    pending.insert(
-        key.clone(),
-        Pending {
-            landing,
-            start: Instant::now(),
-            state: state.secret().clone(),
-            nonce,
-            verifier,
-        },
-    );
+    let flow = Flow {
+        expires: p.started.elapsed() + FLOW_TTL,
+        state,
+        nonce,
+        verifier,
+        landing,
+    };
+    let Ok(value) = serde_json::to_string(&flow) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let mut cookie = p.cookie(FLOW, value, FLOW_TTL.as_secs() as i64);
+    cookie.set_path("/auth/callback");
     (
-        jar.add(p.cookie(FLOW, key, FLOW_TTL as i64)),
+        PrivateCookieJar::new(p.flow_key.clone()).add(cookie),
         Redirect::to(url.as_str()),
     )
         .into_response()
@@ -476,7 +491,7 @@ fn issue_cli_redirect(
     ))
 }
 
-async fn login(State(auth): State<Auth>, jar: CookieJar, Query(login): Query<Login>) -> Response {
+async fn login(State(auth): State<Auth>, Query(login): Query<Login>) -> Response {
     let Some(p) = auth.provider else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -487,7 +502,7 @@ async fn login(State(auth): State<Auth>, jar: CookieJar, Query(login): Query<Log
     } else {
         Landing::Home
     };
-    start_oidc(&p, jar, landing)
+    start_oidc(&p, landing)
 }
 
 #[derive(Deserialize)]
@@ -540,7 +555,6 @@ async fn cli_login(
     }
     start_oidc(
         &p,
-        jar,
         Landing::Cli {
             port: query.port,
             state: query.state,
@@ -563,46 +577,73 @@ async fn callback(
     let Some(p) = auth.provider else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let pending = jar
-        .get(FLOW)
-        .and_then(|cookie| p.pending.lock().ok()?.remove(cookie.value()));
-    let jar = jar.add(p.cookie(FLOW, String::new(), 0));
-    let Some(flow) = pending.filter(|f| {
-        f.start.elapsed().as_secs() < FLOW_TTL && Some(&f.state) == query.state.as_ref()
-    }) else {
-        return (jar, Redirect::to("/?auth=expired")).into_response();
+    let (Some(cookie), Some(state)) = (jar.get(FLOW), query.state) else {
+        return Redirect::to("/?auth=expired").into_response();
     };
-    let Some(code) = query
+    let Some(flow) = Flow::open(&p.flow_key, cookie, &state, p.started.elapsed()) else {
+        // A late callback from an older tab must not clear the current login.
+        return Redirect::to("/?auth=expired").into_response();
+    };
+    let code = query
         .code
-        .filter(|s| !s.is_empty() && query.error.is_none())
-    else {
+        .filter(|s| !s.is_empty() && query.error.is_none());
+    // No unbounded queue of futures waiting for the IdP. Busy callbacks can
+    // retry with the same cookie because they have not yet been consumed.
+    let permit = if code.is_some() {
+        match p.exchanges.try_acquire() {
+            Ok(permit) => Some(permit),
+            Err(_) => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [(header::RETRY_AFTER, "1")],
+                    "登录服务繁忙，请稍后刷新此页面。",
+                )
+                    .into_response();
+            }
+        }
+    } else {
+        None
+    };
+    {
+        let Ok(mut replays) = p.replays.lock() else {
+            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        };
+        if !replays.consume(&flow, p.started.elapsed()) {
+            return Redirect::to("/?auth=expired").into_response();
+        }
+    }
+    let mut clear = p.cookie(FLOW, String::new(), 0);
+    clear.set_path("/auth/callback");
+    let jar = jar.add(clear);
+    let (Some(code), Some(permit)) = (code, permit) else {
         return (jar, Redirect::to("/?auth=failed")).into_response();
     };
     let old = jar.get(SESSION).map(|c| digest(c.value()));
-    let (landing, verifier, nonce) = (flow.landing, flow.verifier, flow.nonce);
-    let (cookie, location) = match establish(&auth.pool, &p, verifier, nonce, code, old).await {
-        Ok(Some((cookie, user_id))) => {
-            let location = match landing {
-                Landing::Home => "/".to_owned(),
-                Landing::Devices(None) => "/#/devices".to_owned(),
-                Landing::Devices(Some(pair)) => format!("/#/devices?code={pair}"),
-                Landing::Cli {
-                    port,
-                    state,
-                    challenge,
-                } => match issue_cli_redirect(&p, user_id, port, &state, challenge) {
-                    Ok(url) => url,
-                    Err(status) => return (jar.add(cookie), status).into_response(),
-                },
-            };
-            (cookie, location)
-        }
-        Ok(None) => (
-            p.cookie(SESSION, String::new(), 0),
-            "/?auth=disabled".to_owned(),
-        ),
-        Err(_) => return (jar, Redirect::to("/?auth=failed")).into_response(),
-    };
+    let landing = flow.landing;
+    let (cookie, location) =
+        match establish(&auth.pool, &p, flow.verifier, flow.nonce, code, old, permit).await {
+            Ok(Some((cookie, user_id))) => {
+                let location = match landing {
+                    Landing::Home => "/".to_owned(),
+                    Landing::Devices(None) => "/#/devices".to_owned(),
+                    Landing::Devices(Some(pair)) => format!("/#/devices?code={pair}"),
+                    Landing::Cli {
+                        port,
+                        state,
+                        challenge,
+                    } => match issue_cli_redirect(&p, user_id, port, &state, challenge) {
+                        Ok(url) => url,
+                        Err(status) => return (jar.add(cookie), status).into_response(),
+                    },
+                };
+                (cookie, location)
+            }
+            Ok(None) => (
+                p.cookie(SESSION, String::new(), 0),
+                "/?auth=disabled".to_owned(),
+            ),
+            Err(_) => return (jar, Redirect::to("/?auth=failed")).into_response(),
+        };
     (jar.add(cookie), Redirect::to(&location)).into_response()
 }
 
@@ -613,6 +654,7 @@ async fn establish(
     nonce: Nonce,
     code: String,
     old: Option<Vec<u8>>,
+    permit: tokio::sync::SemaphorePermit<'_>,
 ) -> Result<Option<(Cookie<'static>, i64)>> {
     let tokens = p
         .client
@@ -620,6 +662,7 @@ async fn establish(
         .set_pkce_verifier(pkce_verifier)
         .request_async(&p.http)
         .await?;
+    drop(permit);
     let verifier = p
         .client
         .id_token_verifier()
@@ -703,5 +746,57 @@ mod tests {
         assert!(valid_cli_token("0123456789abcdef_-", 16, 64));
         assert!(!valid_cli_token("short", 16, 64));
         assert!(!valid_cli_token("bad/char?injected=1", 16, 64));
+    }
+
+    fn flow(expires: Duration) -> Flow {
+        Flow {
+            expires,
+            state: CsrfToken::new("expected".into()),
+            nonce: Nonce::new("nonce".into()),
+            verifier: PkceCodeVerifier::new("v".repeat(43)),
+            landing: Landing::Home,
+        }
+    }
+
+    #[test]
+    fn encrypted_flow_expires_and_is_bound_to_the_process_and_state() {
+        let key = Key::generate();
+        let mut f = flow(FLOW_TTL);
+        f.landing = Landing::Cli {
+            port: 52800,
+            state: "s".repeat(64),
+            challenge: "p".repeat(43),
+        };
+        let response = PrivateCookieJar::new(key.clone())
+            .add(Cookie::new(FLOW, serde_json::to_string(&f).unwrap()))
+            .into_response();
+        let value = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(!value.contains(f.verifier.secret()));
+        let cookie = Cookie::parse_encoded(value.to_owned()).unwrap();
+        let open = |key, state, now| Flow::open(key, &cookie, state, now);
+        let restored = open(&key, "expected", Duration::ZERO).unwrap();
+        assert!(matches!(restored.landing, Landing::Cli { port: 52800, .. }));
+        assert_eq!(restored.verifier.secret(), f.verifier.secret());
+        assert!(open(&key, "expected", FLOW_TTL).is_none());
+        assert!(open(&key, "stale", Duration::ZERO).is_none());
+        assert!(open(&Key::generate(), "expected", Duration::ZERO).is_none());
+    }
+
+    #[test]
+    fn replay_cache_is_bounded_expiry_ordered_and_single_use() {
+        let mut seen = Replays::default();
+        for i in (1..=MAX_REPLAYS + 1).rev() {
+            let f = flow(Duration::from_millis(i as u64));
+            assert!(seen.consume(&f, Duration::ZERO));
+        }
+        assert_eq!(seen.0.len(), MAX_REPLAYS);
+        assert_eq!(seen.0.first().unwrap().0, Duration::from_millis(2));
+        let fresh = flow(FLOW_TTL);
+        let now = Duration::from_secs(10);
+        assert!(seen.consume(&fresh, now));
+        assert!(!seen.consume(&fresh, now));
+        assert_eq!(seen.0.len(), 1);
+        assert!(!seen.consume(&fresh, FLOW_TTL));
+        assert!(seen.0.is_empty());
     }
 }

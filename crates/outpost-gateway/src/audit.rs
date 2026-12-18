@@ -19,16 +19,18 @@ pub struct Reporter {
     worker: tokio::task::JoinHandle<()>,
 }
 impl Reporter {
-    pub fn start(db: &Path) -> Self {
+    pub fn start(path: &Path) -> Self {
         let (tx, rx) = mpsc::channel(2);
-        let worker = tokio::spawn(send(db.with_extension("audit.sock"), rx));
+        let worker = tokio::spawn(send(path.to_path_buf(), rx));
         Self { tx, worker }
     }
 
-    pub fn flush(&self, counters: &mut Counters) {
-        if let Ok(permit) = self.tx.try_reserve() {
-            permit.send(counters.take());
-        }
+    pub fn flush(&self, counters: &mut Counters) -> bool {
+        let Ok(permit) = self.tx.try_reserve() else {
+            return false;
+        };
+        permit.send(counters.take());
+        true
     }
 
     pub async fn shutdown(self, counters: &mut Counters) {
@@ -91,7 +93,7 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let db = dir.path().join("control.db");
         let listener = UnixListener::bind(db.with_extension("audit.sock"))?;
-        let reporter = Reporter::start(&db);
+        let reporter = Reporter::start(&db.with_extension("audit.sock"));
         let mut counters = Counters::default();
         counters.record(
             Bucket::new(1210, DEFAULT_WINDOW, 7, "192.0.2.1".parse()?, Action::Allow),

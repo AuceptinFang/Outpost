@@ -15,12 +15,13 @@ import {
   Route,
   Routes,
   useLocation,
+  useSearchParams,
 } from "react-router";
 import {
   QueryClient,
   QueryClientProvider,
   useMutation,
-  useQuery,
+  useInfiniteQuery,
 } from "@tanstack/react-query";
 import {
   Activity,
@@ -63,7 +64,6 @@ import {
   type SignedOut,
   useEndSession,
   type Snapshot,
-  useWrite,
 } from "./api";
 import { Reports } from "./reports";
 import { Audit } from "./audit";
@@ -72,8 +72,7 @@ import { Preferences } from "./settings";
 import { Devices } from "./devices";
 import { Users } from "./users";
 import { Guide } from "./guide";
-import { CopyPrompt } from "./agent";
-import { Facts, Failure, Modal } from "./shared";
+import { Facts, Modal } from "./shared";
 import "./style.css";
 
 // abyss-ui switches palettes with a `.dark` class. Follow the system until
@@ -275,24 +274,26 @@ function Navigation({ pages }: { pages: Page[] }) {
   );
 }
 
-function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
+function Console({
+  data,
+  offline,
+  more,
+}: {
+  data: Snapshot;
+  offline: boolean;
+  more: ReactNode;
+}) {
   const { pathname } = useLocation();
   const { viewer } = data;
   const [showIdentity, setShowIdentity] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [params, setParams] = useSearchParams();
   const [dark, toggleDark] = useDarkMode();
   const pages: Page[] = [
     {
       path: "/",
       title: "路由规则",
       icon: RouteIcon,
-      element: (
-        <Reports
-          key="mine"
-          data={data}
-          closeForm={creating ? () => setCreating(false) : undefined}
-        />
-      ),
+      element: <Reports key="mine" data={data} />,
     },
     ...(!viewer.local
       ? [
@@ -372,11 +373,6 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       sidebar={<Navigation pages={pages} />}
       header={
         <DashboardHeader>
-          <CopyPrompt
-            local={viewer.local}
-            admin={viewer.admin}
-            className="hidden sm:inline-flex"
-          />
           {(offline ||
             (viewer.admin &&
               !viewer.local &&
@@ -420,7 +416,13 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
       title={title}
       headerAction={
         pathname === "/" ? (
-          <Button onClick={() => setCreating(true)}>
+          <Button
+            onClick={() => {
+              const next = new URLSearchParams(params);
+              next.set("new", "1");
+              setParams(next, { replace: true });
+            }}
+          >
             <Plus aria-hidden />
             新增路由规则
           </Button>
@@ -439,6 +441,7 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
           ))}
           <Route path="*" element={<Navigate to="/" replace />} />
         </Routes>
+        {more}
       </div>
       {showIdentity && (
         <Identity data={data} close={() => setShowIdentity(false)} />
@@ -449,26 +452,15 @@ function Console({ data, offline }: { data: Snapshot; offline: boolean }) {
 
 function Identity({ data, close }: { data: Snapshot; close: () => void }) {
   const { viewer } = data;
-  const tokens = data.agent_tokens ?? 0;
-  const revoke = useWrite(() => undefined);
   return (
-    <Modal title="当前账号" close={close} busy={revoke.isPending}>
+    <Modal title="当前账号" close={close}>
       <Facts
         rows={[
           ["角色", viewer.admin ? "管理员" : "普通用户"],
           ["账号标识", <bdi className="font-mono">{viewer.subject}</bdi>],
-          ["AI 口令", tokens ? `${tokens} 个有效` : "无"],
         ]}
       />
-      <Failure error={revoke.error} />
       <DialogFooter>
-        <Button
-          variant="outline"
-          disabled={!tokens || revoke.isPending}
-          onClick={() => revoke.mutate({ path: "agent-tokens/revoke" })}
-        >
-          作废全部口令
-        </Button>
         <Button variant="outline" onClick={close}>
           关闭
         </Button>
@@ -491,18 +483,35 @@ function App() {
     sessionChanges?.addEventListener("message", receive);
     return () => sessionChanges?.removeEventListener("message", receive);
   }, [endSession]);
-  const query = useQuery({
-    queryKey: ["console"],
-    queryFn: load,
+  const { pathname } = useLocation();
+  const section =
+    new Map([
+      ["/", "mine"],
+      ["/reports", "applications"],
+      ["/devices", "devices"],
+      ["/users", "users"],
+      ["/audit", "users"],
+      ["/log", "events"],
+    ]).get(pathname) ?? "meta";
+  const query = useInfiniteQuery({
+    queryKey: ["console", section],
+    queryFn: ({ pageParam }) => load(section, pageParam),
+    initialPageParam: undefined as number | undefined,
+    getNextPageParam: (last) =>
+      "signedOut" in last
+        ? undefined
+        : last.next?.[section === "mine" ? "applications" : section],
     retry: 1,
+    gcTime: 0,
     refetchInterval: (q) =>
-      q.state.data && "signedOut" in q.state.data
+      q.state.data?.pages.some((p) => "signedOut" in p)
         ? false
-        : window.location.hash.startsWith("#/devices")
+        : section === "devices"
           ? 5000
           : 15000,
   });
-  const data = query.data;
+  const pages = query.data?.pages ?? [];
+  const data = pages[0];
   if (!data)
     return (
       <p
@@ -512,12 +521,47 @@ function App() {
         {query.isError ? "无法连接服务，稍后会自动重试。" : "正在载入…"}
       </p>
     );
+  const ended = pages.find((p): p is SignedOut => "signedOut" in p);
+  if (ended) return <Login {...ended} />;
   if ("signedOut" in data) return <Login {...data} />;
+  const visible = pages.filter(
+    (p): p is Snapshot =>
+      "viewer" in p &&
+      p.viewer.id === data.viewer.id &&
+      p.viewer.admin === data.viewer.admin &&
+      p.viewer.local === data.viewer.local,
+  );
+  const merge = <T extends { id: number }>(items: T[]) =>
+    Array.from(new Map(items.map((item) => [item.id, item])).values());
+  const combined: Snapshot = {
+    ...data,
+    users: merge(visible.flatMap((p) => p.users)),
+    applications: merge(visible.flatMap((p) => p.applications)),
+    events: merge(visible.flatMap((p) => p.events)),
+    devices: merge(visible.flatMap((p) => p.devices)),
+  };
   // Reset drafts and open dialogs when a different account signs in.
   return (
     <Console
       key={data.viewer.local ? "local" : data.viewer.id}
-      data={data}
+      data={combined}
+      more={
+        query.hasNextPage && (
+          <div className="flex items-center justify-end gap-3 text-sm">
+            <span className="text-muted-foreground">
+              当前仅显示已加载的记录
+            </span>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={query.isFetching}
+              onClick={() => void query.fetchNextPage()}
+            >
+              加载更多
+            </Button>
+          </div>
+        )
+      }
       offline={query.isError}
     />
   );

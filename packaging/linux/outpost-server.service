@@ -9,6 +9,10 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 DynamicUser=yes
+Group=outpost-ipc
+RuntimeDirectory=outpost
+RuntimeDirectoryMode=0750
+Environment=OUTPOST_GATEWAY_SOCKET_DIR=/run/outpost
 StateDirectory=outpost
 StateDirectoryMode=0700
 WorkingDirectory=/var/lib/outpost

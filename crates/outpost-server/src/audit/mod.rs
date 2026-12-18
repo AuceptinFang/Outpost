@@ -61,7 +61,13 @@ async fn enqueue(db: &mut SqliteConnection, sink: &str, event: &Value) -> Result
 
 /// Capture the state at submission/revocation in the caller's transaction.
 /// A subsequent revocation cannot change a pending submission's payload.
-pub async fn report(db: &mut SqliteConnection, targets: Targets, id: i64, action: &str) -> Api<()> {
+pub async fn report(
+    db: &mut SqliteConnection,
+    targets: Targets,
+    id: i64,
+    actor_id: i64,
+    action: &str,
+) -> Api<()> {
     if !targets.webhook && !targets.sls {
         return Ok(());
     }
@@ -89,7 +95,7 @@ pub async fn report(db: &mut SqliteConnection, targets: Targets, id: i64, action
     .fetch_all(&mut *db)
     .await?;
     let event = json!({"event_id":format!("application-{id}-{action}"),"event":format!("application.{action}"),
-        "occurred_at":invalidated_at.unwrap_or(submitted_at),"application_id":id,"user_id":user_id,
+        "occurred_at":invalidated_at.unwrap_or(submitted_at),"application_id":id,"user_id":user_id,"actor_id":actor_id,
         "subject":subject,"reason":reason,"targets":blocks,"hosts":hosts,"agreement_version":agreement,
         "submitted_at":submitted_at,"expires_at":expires_at,"invalidated_at":invalidated_at});
     if targets.webhook {
@@ -126,7 +132,7 @@ pub async fn list(
     State(pool): State<SqlitePool>,
     Query(filter): Query<Filter>,
 ) -> Api<Json<Value>> {
-    if !viewer.admin || viewer.agent {
+    if !viewer.admin {
         return Err(Error(StatusCode::FORBIDDEN, "forbidden"));
     }
     if !matches!(filter.action.as_deref(), None | Some("allow" | "deny")) {
@@ -143,10 +149,12 @@ pub async fn list(
         sqlx::query_as("SELECT gateway_seen,dropped_packets FROM audit_status WHERE id=1")
             .fetch_one(&pool)
             .await?;
-    let (pending, retrying): (i64, i64) =
-        sqlx::query_as("SELECT COUNT(*),COUNT(last_error) FROM audit_outbox")
-            .fetch_one(&pool)
-            .await?;
+    let (pending, retrying): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) + (SELECT COUNT(*) FROM audit_sls_pending), COUNT(last_error)
+         FROM audit_outbox",
+    )
+    .fetch_one(&pool)
+    .await?;
     Ok(Json(json!({
         "flows":flows, "targets":targets, "pending":pending, "retrying":retrying,
         "gateway_seen":seen, "dropped_packets":dropped

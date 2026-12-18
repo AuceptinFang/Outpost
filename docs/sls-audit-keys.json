@@ -1,0 +1,6 @@
+{
+  "event":   { "type": "text", "token": [], "caseSensitive": true, "chn": false, "doc_value": false },
+  "user_id": { "type": "long", "doc_value": false },
+  "dest_ip": { "type": "text", "token": [], "caseSensitive": true, "chn": false, "doc_value": false },
+  "action":  { "type": "text", "token": [], "caseSensitive": true, "chn": false, "doc_value": false }
+}

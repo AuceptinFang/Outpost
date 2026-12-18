@@ -34,6 +34,8 @@ impl Bucket {
     }
 }
 
+pub mod policy;
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Delta {
     pub bucket: Bucket,

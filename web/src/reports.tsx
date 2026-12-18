@@ -44,11 +44,9 @@ const badges = {
 export function Reports({
   data,
   history = false,
-  closeForm,
 }: {
   data: Snapshot;
   history?: boolean;
-  closeForm?: () => void;
 }) {
   const user = useUser(data);
   const owners = history && data.viewer.admin && !data.viewer.local;
@@ -60,15 +58,22 @@ export function Reports({
   const [params, setParams] = useSearchParams();
   const location = useLocation();
   const [search, setSearch] = useState("");
-  const [detail, setDetail] = useState<number>();
+  const [detail, setDetail] = useState<{ id: number; revoke?: boolean }>();
   const [saved, setSaved] = useState(false);
-  const creating = !!closeForm;
+  const creating = !history && params.get("new") === "1";
+  const closeForm = () => {
+    const next = new URLSearchParams(params);
+    next.delete("new");
+    setParams(next, { replace: true });
+  };
   useEffect(() => {
     if (creating) setSaved(false);
+  }, [creating]);
+  useEffect(() => {
     if (!saved) return;
     const timer = window.setTimeout(() => setSaved(false), 5000);
     return () => window.clearTimeout(timer);
-  }, [saved, creating]);
+  }, [saved]);
   const resetFilters = () => {
     setSearch("");
     setParams({}, { replace: true });
@@ -97,8 +102,9 @@ export function Reports({
     { label: "用途", className: "hide-sm" },
     { label: "到期时间" },
     { label: "状态" },
+    ...(owners ? [{ label: "操作" }] : []),
   ];
-  const selected = applications.find((r) => r.id === detail);
+  const selected = applications.find((r) => r.id === detail?.id);
   return (
     <>
       {saved && (
@@ -176,7 +182,7 @@ export function Reports({
                       <TableCell className="max-w-64 truncate">
                         <button
                           className="text-primary font-mono hover:underline"
-                          onClick={() => setDetail(r.id)}
+                          onClick={() => setDetail({ id: r.id })}
                         >
                           {items[0] ?? "#" + r.id}
                         </button>
@@ -198,6 +204,23 @@ export function Reports({
                       <TableCell>
                         <Status state={state} />
                       </TableCell>
+                      {owners && (
+                        <TableCell>
+                          {state === "valid" ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() =>
+                                setDetail({ id: r.id, revoke: true })
+                              }
+                            >
+                              撤销
+                            </Button>
+                          ) : (
+                            <span className="text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+                      )}
                     </>
                   );
                 }}
@@ -209,16 +232,17 @@ export function Reports({
           <Details
             data={data}
             item={selected}
+            directRevoke={!!detail?.revoke}
             close={() => setDetail(undefined)}
           />
         )}
       </Card>
-      {closeForm && (
+      {creating && (
         <NewRule
+          key={data.agreement}
           data={data}
           close={closeForm}
           onSaved={() => {
-            closeForm();
             resetFilters();
             setSaved(true);
           }}
@@ -310,6 +334,7 @@ function NewRule({
           <input
             className="accent-primary mt-1 shrink-0"
             type="checkbox"
+            autoComplete="off"
             required
             checked={accepted}
             disabled={write.isPending}
@@ -339,21 +364,24 @@ function NewRule({
 function Details({
   data,
   item: r,
+  directRevoke,
   close,
 }: {
   data: Snapshot;
   item: Report;
+  directRevoke: boolean;
   close: () => void;
 }) {
   const user = useUser(data);
   const own = data.viewer.local
     ? data.users.some((u) => u.id === r.user_id && u.local)
     : data.viewer.id === r.user_id;
-  const [confirm, setConfirm] = useState(false);
+  const [confirm, setConfirm] = useState(directRevoke);
   const write = useWrite(close);
   const state = status(r, data.now);
   const targets = entries(r);
-  if (confirm && own && state === "valid") {
+  const canRevoke = (own || data.viewer.admin) && state === "valid";
+  if (confirm && canRevoke) {
     const summary =
       targets.length > 1
         ? `「${targets[0]}」等 ${targets.length} 个目标`
@@ -361,9 +389,13 @@ function Details({
     return (
       <Confirm
         title={"撤销路由规则 #" + r.id}
-        description={`将撤销${summary}。`}
+        description={
+          own
+            ? `将撤销${summary}。`
+            : `将撤销用户「${user(r.user_id)}」提交的规则，涉及${summary}。该用户的所有设备都会同步此变更。`
+        }
         action="确认撤销"
-        close={() => setConfirm(false)}
+        close={directRevoke ? close : () => setConfirm(false)}
         pending={write.isPending}
         failure={write.error}
         confirm={() =>
@@ -414,7 +446,7 @@ function Details({
         <Button variant="outline" onClick={close}>
           关闭
         </Button>
-        {own && state === "valid" && (
+        {canRevoke && (
           <Button variant="destructive" onClick={() => setConfirm(true)}>
             撤销规则
           </Button>
