@@ -44,7 +44,32 @@ SLS 使用 [PutLogs](https://www.alibabacloud.com/help/en/sls/developer-referenc
 window_start, window_seconds, user_id, dest_ip, action
 ```
 
+出口每 5 秒更新本地统计。SLS 的 `traffic.delta` 按上面的维度汇总，沿用「设置」中的流量审计窗口，默认 20 分钟。窗口结束后等待 10 秒，收齐最后几秒的增量再投递。每组通常只发一条日志，多个分组合并到同一个请求，每批最多 512 条。没有流量时不发空日志。报备提交和撤销仍立即入队。
+
+「待投递」包含 SQLite 中正在累计的分组。只累计启用 SLS 期间收到的增量，重启后继续累计。分组进入发送队列后，重试沿用原内容和 `event_id`。此后收到的迟到增量沿用原来的 `window_start`，在下一个窗口结束后用新的 `event_id` 补发。
+
+流量 `event_id` 保留 `flow-` 前缀和行号。新版本把中间的 128 位批次 ID 从 32 个十六进制字符改为 22 个区分大小写的 Base64URL 字符，每条少 10 字节。已入队事件保持原样。消费端应按完整字符串区分大小写去重，兼容新旧两种格式。
+
 报备和待投递事件在同一个 SQLite 事务中提交。两个目的地独立重试，延时从 1 秒递增到最多 5 分钟，单次请求超时 8 秒。远端成功后本地未收到响应可能导致重复投递，失败重试也可能改变到达顺序。保留期内会持续尝试，成功后删除对应队列项。更换接收端前请确认已清空旧队列，避免积压数据送往新目标。
+
+## SLS 成本控制
+
+先确认 Logstore 的计费模式。按[写入数据量计费](https://help.aliyun.com/zh/sls/billing-per-amount-of-data-written)时，计量依据是压缩前的原始数据量，前 30 天存储已包含。保留 30 天以内时，缩短保留期不会再省存储费。按[使用功能计费](https://help.aliyun.com/zh/sls/billable-items)时，精简索引可以同时减少索引流量和索引存储。LZ4 主要减少传输量和日志本身的存储量。
+
+| 查询需求 | 建议配置 |
+| --- | --- |
+| 只留存，另行导出分析 | 无需检索时可不开索引 |
+| 按事件、用户、目标 IP 和放行结果查原文 | 使用[四字段检索模板](sls-audit-keys.json)，保留完整日志，关闭全文索引和自动添加字段 |
+| 在 SLS 中去重并统计流量 | 在模板上添加区分大小写且不分词的 `event_id`（text），以及 `window_start`、`window_seconds`、`packets`、`bytes`（long）。把参与 SQL 分析的字段的 `doc_value` 设为 `true` |
+
+对尚未建索引的专用 Logstore，可在仓库根目录用[阿里云 CLI](https://help.aliyun.com/zh/sls/developer-reference/index-create-index)创建四字段索引。用有管理权限的账号操作，Outpost 服务账号仍只授予写入权限。
+
+```sh
+aliyun sls create-index --project="$PROJECT" --logstore="$LOGSTORE" \
+  --keys "$(cat docs/sls-audit-keys.json)"
+```
+
+已有索引时，先检查告警、仪表盘和查询依赖，再[逐项精简](https://help.aliyun.com/zh/sls/how-do-i-reduce-index-traffic-fees)。报备和流量共用同一 Logstore，调整保留期会同时影响两者。需要长期留存时，保留总天数，按查阅频率把较早的数据转到[低频存储](https://help.aliyun.com/zh/sls/manage-a-logstore/)。用 [CloudLens for SLS 的计费资源监控](https://help.aliyun.com/zh/sls/view-data-reports-2) 对比该 Logstore 在相近业务量下的日写入量、索引流量和存储量。旧数据到期前，存储费降幅会滞后。
 
 ## 流量和权限
 
