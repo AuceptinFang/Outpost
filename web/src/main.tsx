@@ -15,6 +15,7 @@ import {
   Route,
   Routes,
   useLocation,
+  useSearchParams,
 } from "react-router";
 import {
   QueryClient,
@@ -63,7 +64,6 @@ import {
   type SignedOut,
   useEndSession,
   type Snapshot,
-  useWrite,
 } from "./api";
 import { Reports } from "./reports";
 import { Audit } from "./audit";
@@ -72,8 +72,7 @@ import { Preferences } from "./settings";
 import { Devices } from "./devices";
 import { Users } from "./users";
 import { Guide } from "./guide";
-import { CopyPrompt } from "./agent";
-import { Facts, Failure, Modal } from "./shared";
+import { Facts, Modal } from "./shared";
 import "./style.css";
 
 // abyss-ui switches palettes with a `.dark` class. Follow the system until
@@ -179,23 +178,6 @@ function pairCodeFromHash(): string | null {
   return /^[0-9A-F]{12}$/.test(normalized) ? normalized : null;
 }
 
-// Keep the draft in this tab through the OIDC round trip. Never send its
-// contents to the identity provider or use the draft as a redirect URL.
-const pendingDraft = "outpost.pendingDraft";
-function rememberDraft() {
-  const hash = window.location.hash;
-  sessionStorage.removeItem(pendingDraft);
-  if (!hash.startsWith("#/?")) return;
-  const params = new URLSearchParams(hash.slice(3));
-  if (params.get("draft") !== "1") return;
-  const fields = new URLSearchParams({ draft: "1" });
-  for (const key of ["targets", "reason", "hours"]) {
-    const value = params.get(key);
-    if (value !== null) fields.set(key, value);
-  }
-  sessionStorage.setItem(pendingDraft, fields.toString());
-}
-
 function Login({ signedOut }: SignedOut) {
   const reason =
     signedOut === "login"
@@ -235,9 +217,7 @@ function Login({ signedOut }: SignedOut) {
             </p>
           )}
           <Button asChild>
-            <a href={loginHref} onClick={rememberDraft}>
-              使用统一身份认证登录
-            </a>
+            <a href={loginHref}>使用统一身份认证登录</a>
           </Button>
         </CardContent>
       </Card>
@@ -305,28 +285,15 @@ function Console({
 }) {
   const { pathname } = useLocation();
   const { viewer } = data;
-  useEffect(() => {
-    const draft = sessionStorage.getItem(pendingDraft);
-    sessionStorage.removeItem(pendingDraft);
-    if (draft && (!window.location.hash || window.location.hash === "#/")) {
-      window.location.replace("#/?" + draft);
-    }
-  }, []);
   const [showIdentity, setShowIdentity] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [params, setParams] = useSearchParams();
   const [dark, toggleDark] = useDarkMode();
   const pages: Page[] = [
     {
       path: "/",
       title: "路由规则",
       icon: RouteIcon,
-      element: (
-        <Reports
-          key="mine"
-          data={data}
-          closeForm={creating ? () => setCreating(false) : undefined}
-        />
-      ),
+      element: <Reports key="mine" data={data} />,
     },
     ...(!viewer.local
       ? [
@@ -406,11 +373,6 @@ function Console({
       sidebar={<Navigation pages={pages} />}
       header={
         <DashboardHeader>
-          <CopyPrompt
-            local={viewer.local}
-            admin={viewer.admin}
-            className="hidden sm:inline-flex"
-          />
           {(offline ||
             (viewer.admin &&
               !viewer.local &&
@@ -454,7 +416,13 @@ function Console({
       title={title}
       headerAction={
         pathname === "/" ? (
-          <Button onClick={() => setCreating(true)}>
+          <Button
+            onClick={() => {
+              const next = new URLSearchParams(params);
+              next.set("new", "1");
+              setParams(next, { replace: true });
+            }}
+          >
             <Plus aria-hidden />
             新增路由规则
           </Button>
@@ -484,26 +452,15 @@ function Console({
 
 function Identity({ data, close }: { data: Snapshot; close: () => void }) {
   const { viewer } = data;
-  const tokens = data.agent_tokens ?? 0;
-  const revoke = useWrite(() => undefined);
   return (
-    <Modal title="当前账号" close={close} busy={revoke.isPending}>
+    <Modal title="当前账号" close={close}>
       <Facts
         rows={[
           ["角色", viewer.admin ? "管理员" : "普通用户"],
           ["账号标识", <bdi className="font-mono">{viewer.subject}</bdi>],
-          ["AI 口令", tokens ? `${tokens} 个有效` : "无"],
         ]}
       />
-      <Failure error={revoke.error} />
       <DialogFooter>
-        <Button
-          variant="outline"
-          disabled={!tokens || revoke.isPending}
-          onClick={() => revoke.mutate({ path: "agent-tokens/revoke" })}
-        >
-          作废全部口令
-        </Button>
         <Button variant="outline" onClick={close}>
           关闭
         </Button>

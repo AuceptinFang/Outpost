@@ -67,10 +67,6 @@ try {
       users[0].disabled_at = 301;
       return route.fulfill({ status: 204 });
     }
-    if (pathname === "/api/v1/agent-tokens") {
-      assert.equal(req.method(), "POST");
-      return route.fulfill({ json: { token: "op_test", expires_at: 29100 } });
-    }
     assert.equal(pathname, "/api/v1/console");
     return route.fulfill({
       json: {
@@ -126,28 +122,11 @@ try {
     assert.match(await page.getByRole("alert").textContent(), new RegExp(text));
     await fits();
   }
-  // A draft survives the login redirect. Neither a link nor an earlier
-  // checkbox selection grants consent for a different draft.
-  const draft =
-    origin +
-    "/#/?draft=1&targets=192.0.2.2&hours=3&reason=test%20%23A&accepted_version=v1&accepted=true";
-  await page.goto(draft);
+  // A stale link must not populate the user's form or grant consent.
+  await page.goto(origin + "/#/?draft=1&targets=192.0.2.2&accepted_version=v1");
   await login.click();
-  await page.getByText(/这是一份预填草稿/).waitFor();
-  assert.equal(await page.locator("[name=targets]").inputValue(), "192.0.2.2");
-  assert.equal(await page.locator("[name=reason]").inputValue(), "test #A");
-  assert.equal(await page.locator("[name=hours]").inputValue(), "3");
-  const consent = page.getByRole("checkbox");
-  assert(!(await consent.isChecked()));
-  assert(await button("保存规则").isDisabled());
-  await consent.check();
-  assert(await button("保存规则").isEnabled());
-  await page.goto(draft.replace("192.0.2.2", "192.0.2.3"));
-  await page.locator('[name=targets][value="192.0.2.3"]').waitFor();
-  assert(!(await consent.isChecked()));
-  assert(await button("保存规则").isDisabled());
-  await button("取消").click();
-  await page.waitForURL(origin + "/#/");
+  await page.getByRole("heading", { name: "路由规则" }).waitFor();
+  assert.equal(await page.getByRole("dialog").count(), 0);
   for (const route of ["settings", "users", "log", "reports", "audit"]) {
     await page.goto(origin + "/#/" + route);
     await page.waitForURL(origin + "/#/");
@@ -161,7 +140,6 @@ try {
     await page.keyboard.press("Escape");
     await page.locator("nav a").first().waitFor({ state: "detached" });
   }
-  // In login mode the copied prompt carries a freshly issued token.
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(origin + "/#/devices");
   await link("安装客户端").waitFor();
@@ -190,17 +168,16 @@ try {
     0,
   );
   assert.equal(await page.getByText("未配置出口").count(), 0);
-  await button("复制 AI 提示词").click();
-  await page.getByText("已复制（8 小时内有效）").waitFor();
-  const prompt = await page.evaluate(() => navigator.clipboard.readText());
-  assert(prompt.includes("'op_test'"), prompt);
-  assert(prompt.includes("Authorization: Bearer"), prompt);
-  assert(prompt.includes("禁止代我同意或提交报备"), prompt);
-  assert(prompt.includes(origin + "/agent.md"), prompt);
-  assert(!prompt.includes("部署与升级"), prompt);
-  await page.goto(origin + "/#/");
+  assert.equal(await button("复制 AI 提示词").count(), 0);
+  await page.getByRole("link", { name: "新增路由规则" }).click();
+  await page.getByRole("dialog").waitFor();
+  assert.equal(await page.locator("[name=targets]").inputValue(), "");
+  assert(!(await page.getByRole("checkbox").isChecked()));
+  assert(await button("保存规则").isDisabled());
+  await button("取消").click();
   await button("查看当前账号").click();
   await page.getByText("普通用户").waitFor();
+  assert.equal(await button("作废全部口令").count(), 0);
   await button("关闭").click();
   await button("新增路由规则").waitFor();
   await button("192.0.2.0/24").click();
@@ -220,15 +197,7 @@ try {
   );
   await page.getByRole("heading", { name: "安装客户端" }).waitFor();
   await fits();
-  // An administrator's prompt adds deployment and the settings.
-  await page
-    .getByText("部署和升级服务端，在服务器上运行命令前先问你")
-    .waitFor();
-  await button("复制 AI 提示词").click();
-  await page.getByText("已复制（8 小时内有效）").waitFor();
-  const adminPrompt = await page.evaluate(() => navigator.clipboard.readText());
-  assert(adminPrompt.includes("「部署与升级」"), adminPrompt);
-  assert(adminPrompt.includes("修改控制台设置"), adminPrompt);
+  assert.equal(await page.getByText("交给 AI").count(), 0);
   await page.goto(origin + "/#/");
   await page.getByText("暂无路由规则").waitFor();
   assert.equal(await button("192.0.2.0/24").count(), 0);

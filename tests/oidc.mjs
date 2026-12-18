@@ -250,91 +250,23 @@ try {
   assert.equal(all.applications[0].user_id, user.viewer.id);
   assert.equal(all.events[0].actor_id, user.viewer.id);
   assert.deepEqual((await snapshot(alice)).events, []);
-  // Agent tokens act as their owner, on route rules only.
-  const bearer = (token) => ({ Authorization: "Bearer " + token });
-  const issue = async (session) => {
-    const res = await request("/api/v1/agent-tokens", session, "POST");
-    assert.equal(res.status, 200);
-    return res.json();
-  };
-  const issued = await issue(alice);
-  assert.match(issued.token, /^op_[A-Za-z0-9_-]{43}$/);
-  assert(issued.expires_at > Date.now() / 1000 + 7 * 3600);
-  const agent = (path, method = "GET", body, token = issued.token) =>
-    request(path, "", method, body, bearer(token));
-  const view = await (await agent("/api/v1/console")).json();
-  assert.equal(view.viewer.agent, true);
-  assert.equal(view.viewer.id, user.viewer.id);
-  assert.equal(view.agent_tokens, 1);
-  // A correct agreement version never grants an agent the right to consent.
-  const proposal = {
-    targets: "198.51.100.0/24",
-    reason: "owner-confirmed",
-    hours: 1,
-    accepted_version: view.agreement,
-  };
-  assert.equal(
-    (await agent("/api/v1/applications", "POST", proposal)).status,
-    403,
-  );
-  assert.deepEqual((await snapshot(alice)).applications, view.applications);
-  assert.equal(
-    (await request("/api/v1/applications", alice, "POST", proposal)).status,
-    204,
-  );
-  const added = (await (await agent("/api/v1/console")).json()).applications[0];
-  assert.equal(added.reason, proposal.reason);
-  assert.equal(added.user_id, user.viewer.id);
-  assert.equal(
-    (await agent("/api/v1/applications/" + added.id + "/revoke", "POST"))
-      .status,
-    204,
-  );
-  for (const [path, method, body] of [
-    ["/api/v1/settings", "PUT", user.settings],
-    ["/api/v1/agent-tokens", "POST"],
-    ["/api/v1/agent-tokens/revoke", "POST"],
-    ["/api/v1/overview", "GET"],
-  ])
-    assert.equal((await agent(path, method, body)).status, 403, path);
-  const wrong = await agent("/api/v1/console", "GET", undefined, "op_wrong");
-  assert.equal(wrong.status, 401);
-  assert.equal(await wrong.text(), "tokenInvalid");
-  // An administrator's token may also change the settings, and nothing more.
-  const elevated = (await issue(admin)).token;
-  const adminView = await (
-    await agent("/api/v1/console", "GET", undefined, elevated)
-  ).json();
-  assert.equal(adminView.viewer.admin, true);
-  assert.equal(adminView.viewer.agent, true);
-  assert.equal(
-    (await agent("/api/v1/applications", "POST", proposal, elevated)).status,
-    403,
-  );
-  assert.deepEqual(
-    (await snapshot(admin)).applications,
-    adminView.applications,
-  );
-  assert.equal(
-    (await agent("/api/v1/settings", "PUT", adminView.settings, elevated))
-      .status,
-    204,
-  );
-  for (const [path, method, body] of [
-    ["/api/v1/users/" + user.viewer.id + "/status", "PUT", { disabled: true }],
-    ["/api/v1/agent-tokens", "POST"],
-    ["/api/v1/overview", "GET"],
-  ])
-    assert.equal((await agent(path, method, body, elevated)).status, 403, path);
-  assert.equal(
-    (await request("/api/v1/agent-tokens/revoke", alice, "POST")).status,
-    204,
-  );
-  assert.equal((await agent("/api/v1/console")).status, 401);
-  assert.equal(
-    (await agent("/api/v1/console", "GET", undefined, elevated)).status,
-    200,
-  );
+  // Retired control endpoints and bearer credentials must stay unusable.
+  assert(!("agent_tokens" in all));
+  assert(!("agent" in all.viewer));
+  for (const path of ["/api/v1/agent-tokens", "/api/v1/agent-tokens/revoke"]) {
+    assert.equal((await request(path, admin, "POST")).status, 404);
+  }
+  for (const cookie of ["", alice, admin]) {
+    const old = { Authorization: "Bearer op_retired" };
+    assert.equal(
+      (await request("/api/v1/console", cookie, "GET", undefined, old)).status,
+      401,
+    );
+    assert.equal(
+      (await request("/api/v1/settings", cookie, "PUT", all.settings, old)).status,
+      401,
+    );
+  }
   if (process.env.TEST_DEVICES) {
     const { testDevices } = await import("../web/tests/devices.mjs");
     await testDevices({
@@ -353,7 +285,6 @@ try {
   }
   const revoke = "/api/v1/applications/" + all.applications[0].id + "/revoke";
   assert.equal((await request(revoke, other, "POST")).status, 409);
-  assert.equal((await agent(revoke, "POST", undefined, elevated)).status, 409);
   assert.equal((await request(revoke, admin, "POST")).status, 204);
   assert.equal((await request(revoke, admin, "POST")).status, 409);
   assert.equal((await request(revoke, alice, "POST")).status, 409);
@@ -378,13 +309,8 @@ try {
     request("/api/v1/users/" + id + "/status", token, "PUT", { disabled });
   assert.equal((await status(admin, all.viewer.id, true)).status, 403);
   assert.equal((await status(other, user.viewer.id, true)).status, 403);
-  const late = (await issue(alice)).token;
   assert.equal((await status(admin, user.viewer.id, true)).status, 204);
   assert.equal((await request("/api/v1/console", alice)).status, 401);
-  assert.equal(
-    (await agent("/api/v1/console", "GET", undefined, late)).status,
-    401,
-  );
   await login("alice", "disabled");
   assert.equal((await status(admin, user.viewer.id, false)).status, 204);
   assert.equal((await request("/api/v1/console", alice)).status, 401);

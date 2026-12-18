@@ -193,18 +193,14 @@ try {
   await see("筛选后新增");
   assert.equal(await search.inputValue(), "");
   assert(!page.url().includes("status=expired"));
-  // The agent guide is served with the console and the prompt points at it.
-  const guide = await fetch(url + "/agent.md");
-  assert.equal(guide.status, 200);
-  assert.match(await guide.text(), /必须遵守/);
-  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  assert.equal((await fetch(url + "/agent.md")).status, 404);
   await page.goto(url + "/#/guide");
   await page.getByRole("heading", { name: "使用说明" }).waitFor();
-  await button("复制 AI 提示词").first().click();
-  await see("已复制");
-  const prompt = await page.evaluate(() => navigator.clipboard.readText());
-  assert(prompt.includes(url + "/agent.md"), prompt);
-  assert(prompt.includes("X-Outpost-Console: 1"), prompt);
+  assert.equal(await button("复制 AI 提示词").count(), 0);
+  await page.getByRole("link", { name: "新增路由规则" }).click();
+  await page.getByRole("dialog").waitFor();
+  assert(!(await page.getByRole("checkbox").isChecked()));
+  await button("取消").click();
   await page.emulateMedia({ colorScheme: "dark" });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.goto(url + "/#/");

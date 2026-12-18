@@ -1,5 +1,4 @@
 //! Loopback-only Outpost control plane.
-mod agent;
 mod audit;
 mod auth;
 mod console;

@@ -2,7 +2,6 @@ import type { ReactNode } from "react";
 import { Link } from "react-router";
 import type { Snapshot } from "./api";
 import { InstallClient } from "./install";
-import { CopyPrompt } from "./agent";
 
 function Code({ children }: { children: ReactNode }) {
   return (
@@ -64,12 +63,12 @@ export function Guide({ data }: { data: Snapshot }) {
     title: "新增路由规则",
     body: (
       <p>
-        在
-        <Link className="text-primary hover:underline" to="/">
-          「路由规则」
-        </Link>
-        填目标、用途和时长。目标可以是公网 IPv4、/24 至 /32 网段或域名，最长{" "}
-        {settings.max_hours} 小时。
+        点击
+        <Link className="text-primary hover:underline" to="/?new=1">
+          新增路由规则
+        </Link>{" "}
+        ，填写目标、用途和时长，勾选使用承诺后保存。目标可以是公网 IPv4、/24 至
+        /32 网段或域名，最长 {settings.max_hours} 小时。
       </p>
     ),
   });
@@ -109,47 +108,6 @@ export function Guide({ data }: { data: Snapshot }) {
           </dl>
         </section>
       )}
-      <section className="grid min-w-0 justify-items-start gap-3 text-sm leading-relaxed">
-        <h2 className="text-lg font-semibold">交给 AI</h2>
-        {viewer.local ? (
-          <p>
-            把提示词粘贴给 Claude Code、Codex 等 agent。它会读
-            <a className="text-primary hover:underline" href="/agent.md">
-              给 agent 的说明
-            </a>
-            ，在本机查看或撤销规则。新增时由你打开预填链接、勾选协议并保存。
-            {viewer.admin && "部署或升级服务端前会先问你。"}
-          </p>
-        ) : (
-          <>
-            <p>
-              把提示词粘贴给 Claude Code、Codex 等
-              agent。提示词里带一个只属于你的口令，8 小时内有效，agent
-              凭它可以：
-            </p>
-            <ul className="list-disc space-y-1 pl-5">
-              <li>查看你的路由规则和设备</li>
-              <li>生成预填链接，由你在网页核对规则、勾选协议并保存</li>
-              <li>撤销你的路由规则，撤销前先问你</li>
-              {viewer.admin && (
-                <>
-                  <li>部署和升级服务端，在服务器上运行命令前先问你</li>
-                  <li>修改「设置」，比如填出口地址和公钥</li>
-                </>
-              )}
-            </ul>
-            <p>
-              它不能{viewer.admin ? "" : "改设置、"}
-              管理用户或绑定设备。口令可以在右上角的账号里随时作废。完整规则见
-              <a className="text-primary hover:underline" href="/agent.md">
-                给 agent 的说明
-              </a>
-              。
-            </p>
-          </>
-        )}
-        <CopyPrompt local={viewer.local} admin={viewer.admin} />
-      </section>
     </div>
   );
 }

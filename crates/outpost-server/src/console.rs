@@ -22,7 +22,6 @@ const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 pub fn router() -> Router<SqlitePool> {
     Router::new()
         .merge(crate::devices::console_routes())
-        .merge(crate::agent::routes())
         .route("/api/v1/console", get(snapshot))
         .route("/api/v1/audit", get(crate::audit::list))
         .route("/api/v1/settings", put(update_settings))
@@ -126,8 +125,6 @@ struct Snapshot {
     devices: Vec<Device>,
     events: Vec<Event>,
     next: Cursors,
-    /// The viewer's unexpired agent tokens.
-    agent_tokens: i64,
 }
 
 #[derive(Deserialize, PartialEq, Default)]
@@ -316,12 +313,6 @@ async fn snapshot(
     if matches!(page.section, Section::All | Section::Users) {
         next.users = cursor(&mut users, limit, |u| u.id);
     }
-    let agent_tokens = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM agent_tokens WHERE user_id=? AND expires_at>unixepoch()",
-    )
-    .bind(viewer.id)
-    .fetch_one(&mut *tx)
-    .await?;
     tx.commit().await?;
     Ok(Json(Snapshot {
         viewer,
@@ -334,7 +325,6 @@ async fn snapshot(
         devices,
         events,
         next,
-        agent_tokens,
     }))
 }
 
@@ -547,7 +537,6 @@ async fn revoke(
 ) -> Api<StatusCode> {
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
-    // Issued agent tokens retain their original owner-only revocation scope.
     let owner: i64 = sqlx::query_scalar(
         "UPDATE applications SET invalidated_at=unixepoch()
          WHERE id=? AND (user_id=? OR ?) AND invalidated_at IS NULL AND expires_at>unixepoch()
@@ -555,7 +544,7 @@ async fn revoke(
     )
     .bind(id)
     .bind(actor)
-    .bind(viewer.admin && !viewer.agent)
+    .bind(viewer.admin)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error(StatusCode::CONFLICT, "stale"))?;
@@ -630,7 +619,6 @@ async fn pages_are_scoped_before_loading_targets() -> anyhow::Result<()> {
                 subject: "one".into(),
                 local: false,
                 admin,
-                agent: false,
             }),
             Extension(Changes::new(2)),
             Query(Page {

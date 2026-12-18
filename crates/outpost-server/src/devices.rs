@@ -727,7 +727,6 @@ mod tests {
             subject: "owner".into(),
             admin: false,
             local: false,
-            agent: false,
         };
         for n in [1, 2] {
             let key = STANDARD.encode([n; 32]);

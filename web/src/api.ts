@@ -71,8 +71,6 @@ export type Snapshot = {
   devices: Device[];
   events: Event[];
   next?: Partial<Record<string, number | null>>;
-  /** The viewer's unexpired agent tokens. */
-  agent_tokens?: number;
 };
 
 export type State = "valid" | "expired" | "revoked";
@@ -172,14 +170,6 @@ export async function load(
 
 export function logout() {
   return api("/auth/logout", "POST");
-}
-
-/** Issue a token an agent uses as the signed-in user, on route rules only. */
-export async function issueAgentToken(): Promise<{
-  token: string;
-  expires_at: number;
-}> {
-  return (await api("/api/v1/agent-tokens", "POST")).json();
 }
 
 export function useEndSession() {

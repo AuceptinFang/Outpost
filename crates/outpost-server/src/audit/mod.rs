@@ -132,7 +132,7 @@ pub async fn list(
     State(pool): State<SqlitePool>,
     Query(filter): Query<Filter>,
 ) -> Api<Json<Value>> {
-    if !viewer.admin || viewer.agent {
+    if !viewer.admin {
         return Err(Error(StatusCode::FORBIDDEN, "forbidden"));
     }
     if !matches!(filter.action.as_deref(), None | Some("allow" | "deny")) {

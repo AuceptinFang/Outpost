@@ -86,8 +86,6 @@ pub struct Viewer {
     pub subject: String,
     pub admin: bool,
     pub local: bool,
-    /// Signed in with an agent token rather than a browser session.
-    pub agent: bool,
 }
 
 fn env_value(key: &str) -> Result<Option<String>> {
@@ -301,7 +299,7 @@ async fn same_origin(State(auth): State<Auth>, req: Request, next: Next) -> Resp
     response
 }
 
-pub(crate) fn digest(token: &str) -> Vec<u8> {
+fn digest(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
@@ -311,42 +309,22 @@ async fn authenticate(
     mut req: Request,
     next: Next,
 ) -> Response {
-    let bearer = req
+    // Console requests use the browser session. Never fall back to a cookie
+    // or local privileges when a deprecated bearer credential is presented.
+    if req
         .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::to_owned);
-    let viewer = if let (Some(p), Some(token)) = (&auth.provider, bearer) {
-        // An agent token acts as its owner, on route rules and, for an
-        // administrator, the settings. The role is checked on every request.
-        let row: Result<Option<(i64, String, Option<i64>)>, _> = sqlx::query_as(
-            "SELECT u.id,u.subject,u.disabled_at FROM agent_tokens t JOIN users u ON u.id=t.user_id
-             WHERE t.digest=? AND t.expires_at>unixepoch() AND u.issuer=?",
-        )
-        .bind(digest(&token))
-        .bind(&p.issuer)
-        .fetch_optional(&auth.pool)
-        .await;
-        match row {
-            Ok(Some((id, subject, None))) => {
-                let admin = p.admins.contains(&subject);
-                if !crate::agent::allowed(req.method(), req.uri().path(), admin) {
-                    return (StatusCode::FORBIDDEN, "forbidden").into_response();
-                }
-                Viewer {
-                    id: Some(id),
-                    admin,
-                    subject,
-                    local: false,
-                    agent: true,
-                }
-            }
-            Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
-            Ok(None) => return (StatusCode::UNAUTHORIZED, "tokenInvalid").into_response(),
-            Err(_) => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    } else if let Some(p) = auth.provider {
+        .get_all(header::AUTHORIZATION)
+        .iter()
+        .any(|value| {
+            value
+                .as_bytes()
+                .get(..7)
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"Bearer "))
+        })
+    {
+        return (StatusCode::UNAUTHORIZED, "loginRequired").into_response();
+    }
+    let viewer = if let Some(p) = auth.provider {
         let unauthorized = || (StatusCode::UNAUTHORIZED, "loginRequired").into_response();
         let Some(cookie) = jar.get(SESSION) else {
             return unauthorized();
@@ -361,7 +339,6 @@ async fn authenticate(
                 admin: p.admins.contains(&subject),
                 subject,
                 local: false,
-                agent: false,
             },
             Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
             Ok(None) => return unauthorized(),
@@ -373,7 +350,6 @@ async fn authenticate(
             admin: true,
             local: true,
             subject: "local".to_owned(),
-            agent: false,
         }
     };
     if !viewer.admin && req.uri().path() == "/api/v1/overview" {

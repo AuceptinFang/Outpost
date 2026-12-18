@@ -44,11 +44,9 @@ const badges = {
 export function Reports({
   data,
   history = false,
-  closeForm,
 }: {
   data: Snapshot;
   history?: boolean;
-  closeForm?: () => void;
 }) {
   const user = useUser(data);
   const owners = history && data.viewer.admin && !data.viewer.local;
@@ -62,20 +60,20 @@ export function Reports({
   const [search, setSearch] = useState("");
   const [detail, setDetail] = useState<{ id: number; revoke?: boolean }>();
   const [saved, setSaved] = useState(false);
-  // A link can only prefill the three editable fields. Consent is always
-  // local to this form and is reset when a different link is opened.
-  const draft = !history && params.get("draft") === "1" ? params : null;
-  const creating = !!closeForm || !!draft;
-  const dismiss = () => {
-    closeForm?.();
-    if (draft) setParams({}, { replace: true });
+  const creating = !history && params.get("new") === "1";
+  const closeForm = () => {
+    const next = new URLSearchParams(params);
+    next.delete("new");
+    setParams(next, { replace: true });
   };
   useEffect(() => {
     if (creating) setSaved(false);
+  }, [creating]);
+  useEffect(() => {
     if (!saved) return;
     const timer = window.setTimeout(() => setSaved(false), 5000);
     return () => window.clearTimeout(timer);
-  }, [saved, creating]);
+  }, [saved]);
   const resetFilters = () => {
     setSearch("");
     setParams({}, { replace: true });
@@ -241,12 +239,10 @@ export function Reports({
       </Card>
       {creating && (
         <NewRule
-          key={location.search + ":" + data.agreement}
+          key={data.agreement}
           data={data}
-          draft={draft}
-          close={dismiss}
+          close={closeForm}
           onSaved={() => {
-            closeForm?.();
             resetFilters();
             setSaved(true);
           }}
@@ -262,12 +258,10 @@ function Status({ state }: { state: State }) {
 
 function NewRule({
   data,
-  draft,
   close,
   onSaved,
 }: {
   data: Snapshot;
-  draft: URLSearchParams | null;
   close: () => void;
   onSaved: () => void;
 }) {
@@ -295,16 +289,10 @@ function NewRule({
           });
         }}
       >
-        {draft && (
-          <p className="text-sm">
-            这是一份预填草稿，尚未生效。请核对全部目标、用途和有效时长，再决定是否同意并保存。
-          </p>
-        )}
         <label className="field">
           路由目标
           <Input
             name="targets"
-            defaultValue={draft?.get("targets") ?? ""}
             disabled={write.isPending}
             autoFocus
             spellCheck={false}
@@ -322,7 +310,6 @@ function NewRule({
           <textarea
             required
             name="reason"
-            defaultValue={draft?.get("reason") ?? ""}
             disabled={write.isPending}
             rows={3}
             maxLength={500}
@@ -339,7 +326,7 @@ function NewRule({
             disabled={write.isPending}
             min="1"
             max={data.settings.max_hours}
-            defaultValue={draft?.get("hours") ?? data.settings.default_hours}
+            defaultValue={data.settings.default_hours}
             className="w-28"
           />
         </label>
