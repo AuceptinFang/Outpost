@@ -25,10 +25,12 @@ impl Reporter {
         Self { tx, worker }
     }
 
-    pub fn flush(&self, counters: &mut Counters) {
-        if let Ok(permit) = self.tx.try_reserve() {
-            permit.send(counters.take());
-        }
+    pub fn flush(&self, counters: &mut Counters) -> bool {
+        let Ok(permit) = self.tx.try_reserve() else {
+            return false;
+        };
+        permit.send(counters.take());
+        true
     }
 
     pub async fn shutdown(self, counters: &mut Counters) {

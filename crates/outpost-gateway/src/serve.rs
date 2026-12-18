@@ -1,26 +1,37 @@
 //! Resident WireGuard gateway daemon (`outpost-gateway serve` & `public-key`).
 //! Opens one TUN interface for the tunnel pool, enforces per-packet policy in
 //! memory using policy snapshots, and relies on OS IPv4 forwarding/NAT.
+mod forward;
+mod sockets;
+
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use outpost_gateway::{
     policy::PolicySnapshot,
-    router::{GatewayEngine, RouterAction},
+    router::{GatewayEngine, LANES, Route, RouterAction},
 };
 use outpost_protocol::device::{GATEWAY_TUNNEL_IP, TUNNEL_MTU, TUNNEL_PREFIX};
 use rand_core::OsRng;
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
 use std::{
+    collections::HashMap,
     fs,
-    io::ErrorKind,
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::{net::UdpSocket, sync::mpsc, time};
+use tokio::{
+    net::UdpSocket,
+    sync::{broadcast, mpsc},
+    task::JoinSet,
+    time,
+};
 use tun_rs::{DeviceBuilder, InterruptEvent};
 
 const POLICY_REFRESH: Duration = Duration::from_secs(1);
@@ -135,6 +146,7 @@ struct ServeArgs {
     key: PathBuf,
     listen: SocketAddr,
     tun_name: String,
+    workers: usize,
     // Read only by the Linux NAT setup.
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     nat_out: Option<String>,
@@ -150,7 +162,18 @@ fn settings(var: &dyn Fn(&str) -> Option<String>, routes: &str, linux: bool) -> 
         )?),
         None => None,
     };
+    let workers = match var("OUTPOST_GATEWAY_WORKERS") {
+        Some(value) => value.parse().context("invalid OUTPOST_GATEWAY_WORKERS")?,
+        None => thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(16),
+    };
+    ensure!(
+        (1..=LANES).contains(&workers),
+        "OUTPOST_GATEWAY_WORKERS must be 1..={LANES}"
+    );
     Ok(ServeArgs {
+        workers,
         db: var("OUTPOST_GATEWAY_DB")
             .unwrap_or_else(|| DEFAULT_DB.into())
             .into(),
@@ -265,16 +288,12 @@ impl PolicySource {
     }
 }
 
-fn apply_policy(engine: &mut GatewayEngine, update: Result<PolicySnapshot>) -> Result<()> {
-    match update {
-        Ok(snapshot) => engine.sync_policy(snapshot),
-        Err(err) => {
-            // A failed read may hide a revocation. Discard the sessions as well as the rules.
-            engine.sync_policy(PolicySnapshot::default());
-            return Err(err);
-        }
-    }
-    Ok(())
+fn device_routes(update: &forward::Update) -> HashMap<[u8; 32], usize> {
+    update
+        .snapshot
+        .devices()
+        .filter_map(|d| Some((d.public_key, update.lanes.get(d.device_id)?)))
+        .collect()
 }
 
 // Bound the age of a snapshot even if the worker stalls outside async I/O.
@@ -283,6 +302,25 @@ const POLICY_MAX_AGE: Duration = Duration::from_secs(2);
 struct PolicyUpdate {
     started: time::Instant,
     snapshot: Result<PolicySnapshot>,
+}
+
+impl PolicyUpdate {
+    fn prepare(
+        self,
+        previous: Option<&forward::Lanes>,
+        workers: usize,
+    ) -> (forward::Update, Result<()>) {
+        // Always publish failures too. Missing a revocation must drop sessions
+        // even when the next successful snapshot contains the same keys.
+        let (snapshot, result) = match self.snapshot {
+            Ok(snapshot) => (snapshot, Ok(())),
+            Err(e) => (PolicySnapshot::default(), Err(e)),
+        };
+        (
+            forward::Update::new(self.started, snapshot, previous, workers),
+            result,
+        )
+    }
 }
 
 fn policy_worker(mut source: PolicySource) -> Result<mpsc::Receiver<PolicyUpdate>> {
@@ -322,61 +360,11 @@ fn policy_worker(mut source: PolicySource) -> Result<mpsc::Receiver<PolicyUpdate
     Ok(rx)
 }
 
-enum Input {
-    Udp(std::io::Result<(usize, SocketAddr)>),
-    Tun(Option<Vec<u8>>),
-}
-
-// Poll the other direction first after a win. A quiet direction never blocks
-// the busy one. Both receive futures are cancellation safe.
-async fn next_packet(
-    prefer_tun: &mut bool,
-    udp: impl Future<Output = std::io::Result<(usize, SocketAddr)>>,
-    tun: impl Future<Output = Option<Vec<u8>>>,
-) -> Input {
-    let packet = if *prefer_tun {
-        tokio::select! {
-            biased;
-            value = tun => Input::Tun(value),
-            value = udp => Input::Udp(value),
-        }
-    } else {
-        tokio::select! {
-            biased;
-            value = udp => Input::Udp(value),
-            value = tun => Input::Tun(value),
-        }
-    };
-    *prefer_tun = matches!(packet, Input::Udp(_));
-    packet
-}
-
-#[derive(Default)]
-struct SendFailures {
-    udp: u64,
-    tun: u64,
-}
-
-impl SendFailures {
-    fn send_udp(&mut self, udp: &UdpSocket, dst: SocketAddr, pkt: &[u8]) {
-        if !matches!(udp.try_send_to(pkt, dst), Ok(n) if n == pkt.len()) {
-            self.udp += 1;
-        }
-    }
-
-    fn report(&mut self) {
-        if self.udp != 0 || self.tun != 0 {
-            eprintln!("gateway send drops: udp={}, tun={}", self.udp, self.tun);
-            *self = Self::default();
-        }
-    }
-}
-
 #[tokio::main(flavor = "current_thread")]
 pub async fn run(args: &[String]) -> Result<()> {
     ensure!(
         args.is_empty(),
-        "usage: outpost-gateway serve (configure with OUTPOST_GATEWAY_DB, _KEY, _LISTEN, _TUN, _NAT_OUT)"
+        "usage: outpost-gateway serve (configure with OUTPOST_GATEWAY_DB, _KEY, _LISTEN, _TUN, _NAT_OUT, _WORKERS)"
     );
     let linux = cfg!(target_os = "linux");
     let routes = if linux {
@@ -413,9 +401,15 @@ pub async fn run(args: &[String]) -> Result<()> {
             .with_context(|| format!("open SQLite database {}", cfg.db.display()))?;
         (PolicySource::Local(db), cfg.db.with_extension("audit.sock"))
     };
-    let mut engine = GatewayEngine::new(secret);
-    let initial = time::Instant::now();
-    apply_policy(&mut engine, source.load().await)?;
+    let ingress = GatewayEngine::new(secret.clone());
+    let initial = forward::Update::new(
+        time::Instant::now(),
+        source.load().await?,
+        None,
+        cfg.workers,
+    );
+    let mut by_key = device_routes(&initial);
+    let (routes_tx, routes_rx) = tokio::sync::watch::channel(initial.lanes.clone());
     let mut updates = policy_worker(source)?;
 
     let mut builder = DeviceBuilder::new()
@@ -432,51 +426,71 @@ pub async fn run(args: &[String]) -> Result<()> {
     #[cfg(target_os = "linux")]
     let _nat = NatGuard::setup(cfg.nat_out.as_deref())?;
 
-    let udp = UdpSocket::bind(cfg.listen)
-        .await
-        .with_context(|| format!("bind UDP {}", cfg.listen))?;
+    let sockets = sockets::open(cfg.listen)?;
+    let udp = UdpSocket::from_std(sockets.control.try_clone()?)?;
+    let mut tasks = JoinSet::new();
+    // Ordered fanout. A worker that falls behind discards its sessions.
+    let (policies, _) = broadcast::channel::<forward::Update>(2);
+    let mut queues = Vec::with_capacity(LANES);
+    let mut workers = Vec::new();
+    for id in 0..cfg.workers {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let sender = sockets.lanes[id]
+            .as_ref()
+            .unwrap_or(&sockets.control)
+            .try_clone()?;
+        workers.push((
+            runtime,
+            forward::Worker {
+                id,
+                count: cfg.workers,
+                engine: GatewayEngine::new(secret.clone()),
+                lanes: Vec::new(),
+                tun: tun.clone(),
+                udp: sender,
+                audit: crate::audit::Reporter::start(&audit_path),
+                failures: forward::Failures::default(),
+            },
+        ));
+    }
+    for (i, socket) in sockets.lanes.into_iter().enumerate() {
+        let (runtime, worker) = &mut workers[i % cfg.workers];
+        let _entered = runtime.enter();
+        let (tx, lane) = forward::channel(socket)?;
+        queues.push(tx);
+        worker.lanes.push(lane);
+    }
+    for (runtime, worker) in workers {
+        let rx = policies.subscribe();
+        tasks.spawn_blocking(move || runtime.block_on(worker.run(rx)));
+    }
+    let _ = policies.send(initial);
+    let tun_drops = Arc::new(AtomicU64::new(0));
+    let reader_drops = tun_drops.clone();
+    let reader_int = interrupt.clone();
+    let reader_queues = queues.clone();
+    tasks.spawn_blocking(move || {
+        forward::read_tun(tun, reader_int, reader_queues, reader_drops, routes_rx)
+    });
 
     println!(
-        "outpost-gateway listening on {} (tun {}, {}/{}, public_key={}, peers={})",
+        "outpost-gateway listening on {} (tun {}, {}/{}, public_key={}, peers={}, workers={}, lanes={})",
         udp.local_addr()?,
         tun_name,
         GATEWAY_TUNNEL_IP,
         TUNNEL_PREFIX,
-        STANDARD.encode(engine.public_key().as_bytes()),
-        engine.peer_count(),
+        STANDARD.encode(ingress.public_key().as_bytes()),
+        by_key.len(),
+        cfg.workers,
+        LANES,
     );
-
-    let (tun_tx, mut tun_rx) = mpsc::channel::<Vec<u8>>(256);
-    let reader_tun = tun.clone();
-    let reader_int = interrupt.clone();
-    let reader = thread::spawn(move || {
-        let mut buf = [0u8; 2048];
-        loop {
-            match reader_tun.recv_intr(&mut buf, &reader_int) {
-                Ok(n) if n > 0 => {
-                    if tun_tx.blocking_send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Ok(_) => break,
-                Err(e) if e.kind() == ErrorKind::WouldBlock => continue,
-                Err(_) => break,
-            }
-        }
-    });
-
-    let audit = crate::audit::Reporter::start(&audit_path);
-    let mut audit_tick = time::interval(Duration::from_secs(5));
-    audit_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
     let mut limiter_tick = time::interval(Duration::from_secs(1));
     limiter_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-    let expiry = time::sleep_until(initial + POLICY_MAX_AGE);
-    tokio::pin!(expiry);
-    let mut prefer_tun = false;
-    let mut failures = SendFailures::default();
-    let mut wg_tick = time::interval(TIMER_TICK);
-    wg_tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-
+    let mut report = time::interval(Duration::from_secs(5));
+    let mut failures = forward::Failures::default();
+    let mut udp_drops = 0u64;
     let mut udp_buf = [0u8; 2048];
 
     let shutdown = async {
@@ -502,73 +516,77 @@ pub async fn run(args: &[String]) -> Result<()> {
         tokio::select! {
             biased;
             _ = &mut shutdown => break Ok(()),
-            _ = &mut expiry => {
-                engine.sync_policy(PolicySnapshot::default());
-                eprintln!("policy worker stalled, all peers removed");
-                expiry.as_mut().reset(time::Instant::now() + POLICY_MAX_AGE);
+            stopped = tasks.join_next() => {
+                break match stopped {
+                    Some(Ok(Err(e))) => Err(e),
+                    Some(Err(e)) => Err(e.into()),
+                    _ => Err(anyhow::anyhow!("gateway forwarding thread stopped")),
+                };
             }
             update = updates.recv() => {
                 let Some(update) = update else {
                     break Err(anyhow::anyhow!("policy worker stopped"));
                 };
-                let deadline = update.started + POLICY_MAX_AGE;
-                if deadline <= time::Instant::now() {
-                    engine.sync_policy(PolicySnapshot::default());
-                    continue;
-                }
-                expiry.as_mut().reset(deadline);
-                if let Err(err) = apply_policy(&mut engine, update.snapshot) {
+                let (next, status) = update.prepare(Some(&routes_tx.borrow()), cfg.workers);
+                if let Err(err) = status {
                     eprintln!("policy refresh failed, all peers removed: {err}");
                 }
+                by_key = device_routes(&next);
+                routes_tx.send_replace(next.lanes.clone());
+                let _ = policies.send(next);
             }
-            _ = limiter_tick.tick() => engine.reset_rate_limiter(),
-            _ = audit_tick.tick() => {
-                audit.flush(&mut engine.audit);
-                failures.report();
-            }
-            _ = wg_tick.tick() => {
-                for (dst, pkt) in engine.tick_timers() {
-                    failures.send_udp(&udp, dst, &pkt);
+            _ = limiter_tick.tick() => ingress.reset_rate_limiter(),
+            _ = report.tick() => {
+                let tun = tun_drops.swap(0, Ordering::Relaxed);
+                if tun != 0 || udp_drops != 0 {
+                    eprintln!("gateway queue drops: udp={udp_drops}, tun={tun}");
+                    udp_drops = 0;
                 }
+                failures.report("control");
             }
-            input = next_packet(&mut prefer_tun, udp.recv_from(&mut udp_buf), tun_rx.recv()) => {
-                match input {
-                    Input::Udp(Ok((n, src))) => {
-                        for action in engine.handle_udp(src, &udp_buf[..n], now_unix()) {
-                            match action {
-                                RouterAction::SendUdp(dst, pkt) => failures.send_udp(&udp, dst, &pkt),
-                                RouterAction::SendTun(pkt) => {
-                                    if !matches!(tun.send(&pkt), Ok(n) if n == pkt.len()) {
-                                        failures.tun += 1;
-                                    }
-                                }
+            packet = udp.recv_from(&mut udp_buf) => {
+                let Ok((n, src)) = packet else { continue; };
+                match ingress.dispatch(src, &udp_buf[..n]) {
+                    Ok(packet) => {
+                        let lane = match packet.route() {
+                            Route::Initiator(key) => {
+                                let Some(&lane) = by_key.get(&key) else {continue};
+                                lane
                             }
+                            Route::Receiver(idx) => idx as usize % LANES,
+                        };
+                        if queues[lane].try_send(forward::Packet::Udp(packet)).is_err() {
+                            udp_drops += 1;
                         }
                     }
-                    Input::Udp(Err(_)) => continue,
-                    Input::Tun(Some(pkt)) => {
-                        if let Some((dst, enc)) = engine.handle_tun(&pkt, now_unix()) {
-                            failures.send_udp(&udp, dst, &enc);
-                        }
-                    }
-                    Input::Tun(None) => break Err(anyhow::anyhow!("TUN reader stopped")),
+                    Err(Some(RouterAction::SendUdp(dst, pkt))) => failures.udp(&sockets.control, dst, &pkt),
+                    _ => (),
                 }
             }
         }
     };
-
     drop(updates);
+    drop(policies);
     let _ = interrupt.trigger();
-    drop(tun_rx);
-    let _ = reader.join();
-    failures.report();
-    audit.shutdown(&mut engine.audit).await;
+    while let Some(joined) = tasks.join_next().await {
+        joined??;
+    }
     result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn apply_policy(engine: &mut GatewayEngine, update: Result<PolicySnapshot>) -> Result<()> {
+        let (next, result) = PolicyUpdate {
+            started: time::Instant::now(),
+            snapshot: update,
+        }
+        .prepare(None, 1);
+        next.install(engine, 0, 1);
+        result
+    }
 
     const ROUTES: &str =
         "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT
@@ -635,32 +653,18 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         Ok(())
     }
 
-    #[tokio::test]
-    async fn both_directions_progress_when_busy_and_when_one_is_idle() -> Result<()> {
-        use std::future::{pending, ready};
-        let addr: SocketAddr = "127.0.0.1:51820".parse()?;
-        let mut prefer_tun = false;
-        for i in 0..1024 {
-            let packet =
-                next_packet(&mut prefer_tun, ready(Ok((1, addr))), ready(Some(vec![1]))).await;
-            assert_eq!(matches!(packet, Input::Tun(_)), i % 2 == 1);
+    #[test]
+    fn rejects_invalid_worker_counts() {
+        for count in ["0", "65", "abc"] {
+            assert!(
+                settings(
+                    &|name| (name == "OUTPOST_GATEWAY_WORKERS").then(|| count.to_owned()),
+                    ROUTES,
+                    true
+                )
+                .is_err()
+            );
         }
-        time::timeout(Duration::from_secs(1), async {
-            for _ in 0..2 {
-                assert!(matches!(
-                    next_packet(&mut prefer_tun, ready(Ok((1, addr))), pending()).await,
-                    Input::Udp(_)
-                ));
-            }
-            for _ in 0..2 {
-                assert!(matches!(
-                    next_packet(&mut prefer_tun, pending(), ready(Some(vec![1]))).await,
-                    Input::Tun(_)
-                ));
-            }
-        })
-        .await?;
-        Ok(())
     }
 
     #[tokio::test]
@@ -671,13 +675,10 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
         let listener = UnixListener::bind(&path)?;
         let mut updates = policy_worker(PolicySource::Socket(path))?;
         let (_stalled, _) = time::timeout(Duration::from_secs(4), listener.accept()).await??;
-        let mut prefer_tun = false;
-        let packet = tokio::select! {
-            biased;
-            _ = updates.recv() => panic!("unexpected policy response"),
-            packet = next_packet(&mut prefer_tun, std::future::pending(), std::future::ready(Some(vec![1]))) => packet,
-        };
-        assert!(matches!(packet, Input::Tun(Some(_))));
+        assert!(matches!(
+            updates.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
         let update = time::timeout(Duration::from_secs(4), updates.recv())
             .await?
             .unwrap();
