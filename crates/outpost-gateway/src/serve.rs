@@ -120,16 +120,26 @@ fn default_route(table: &str) -> Option<String> {
 }
 
 fn load_secret(path: &Path) -> Result<StaticSecret> {
+    let credentials = std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from);
+    load_secret_from(path, credentials.as_deref())
+}
+
+fn load_secret_from(path: &Path, credentials: Option<&Path>) -> Result<StaticSecret> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("inspect key file {}", path.display()))?;
+        // systemd keeps credentials private to the unit, but hands them over
+        // as 0440 or 0400 owned by root. Other key files must be 0600.
+        let managed = credentials.is_some_and(|dir| path.parent() == Some(dir));
         ensure!(
-            meta.is_file() && meta.permissions().mode() & 0o077 == 0,
+            meta.is_file() && (managed || meta.permissions().mode() & 0o077 == 0),
             "private key must be a regular file accessible only to its owner (0600)"
         );
     }
+    #[cfg(not(unix))]
+    let _ = credentials;
     let raw = fs::read_to_string(path)?;
     let bytes: [u8; 32] = STANDARD
         .decode(raw.trim())
@@ -550,6 +560,25 @@ down0\t00000000\t00000000\t0000\t0\t0\t1\t00000000\t0\t0\t0
             );
         }
         assert_eq!(ensure_key(&path)?.to_bytes(), first.to_bytes());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn systemd_credentials_may_be_group_readable() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join(KEY_NAME);
+        let secret = StaticSecret::random_from_rng(OsRng);
+        fs::write(&path, STANDARD.encode(secret.to_bytes()))?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o440))?;
+        assert!(load_secret_from(&path, None).is_err());
+        assert_eq!(
+            load_secret_from(&path, Some(dir.path()))?.to_bytes(),
+            secret.to_bytes()
+        );
+        let other = tempfile::tempdir()?;
+        assert!(load_secret_from(&path, Some(other.path())).is_err());
         Ok(())
     }
 
