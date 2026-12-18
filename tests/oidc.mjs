@@ -79,6 +79,11 @@ const idp = createServer(async (req, res) => {
   const pending = codes.get(form.get("code"));
   assert(pending);
   codes.delete(form.get("code"));
+  if (pending.hold) {
+    await pending.hold();
+    res.writeHead(400);
+    return reply({ error: "invalid_grant" });
+  }
   const { params, sub, error } = pending;
   assert.equal(form.get("grant_type"), "authorization_code");
   assert.equal(form.get("redirect_uri"), base + "/auth/callback");
@@ -129,6 +134,7 @@ const server = spawn(binary, [], {
     OUTPOST_OIDC_CLIENT_SECRET: secret,
     OUTPOST_OIDC_CLIENT_ID: client,
     OUTPOST_OIDC_ADMIN_SUBJECTS: "admin",
+    OUTPOST_TRUST_REAL_IP: process.env.TEST_DEVICES ? "0" : "1",
     OUTPOST_OIDC_ISSUER: issuer,
     OUTPOST_WEBHOOK_URL: new URL("/hook", issuer).href,
   },
@@ -158,6 +164,10 @@ async function login(sub, error = "") {
   const start = await request("/auth/login");
   assert.equal(start.status, 303);
   const browser = cookie(start, "outpost_login");
+  const setCookie = start.headers.get("set-cookie");
+  assert.match(setCookie, /Path=\/auth\/callback(?:;|$)/);
+  assert.match(setCookie, /Max-Age=300(?:;|$)/);
+  assert(browser.length < 2048);
   const params = new URL(start.headers.get("location")).searchParams;
   assert.equal(params.get("code_challenge_method"), "S256");
   assert.equal(params.get("scope"), "openid");
@@ -171,6 +181,15 @@ async function login(sub, error = "") {
   const path = "/auth/callback?" + query;
   const invalid = await request(path);
   assert.equal(invalid.headers.get("location"), "/?auth=expired");
+  if (!error) {
+    const tampered = browser.replace(/=(.)/, (_, c) =>
+      c === "A" ? "=B" : "=A",
+    );
+    const badCookie = await request(path, tampered);
+    assert.equal(badCookie.headers.get("location"), "/?auth=expired");
+    assert.equal(badCookie.headers.has("set-cookie"), false);
+    assert(codes.has(code));
+  }
   const cb = await request(path, browser);
   assert.equal(cb.status, 303);
   const expected =
@@ -204,6 +223,83 @@ try {
   lines.on("line", console.error);
   assert.equal((await request("/api/v1/console")).status, 401);
   assert.equal((await request("/api/v1/overview")).status, 401);
+  // A run of locally initiated flows exceeds the old global burst. It
+  // must neither consume a shared slot nor invalidate a separate browser.
+  const early = await request("/auth/login?devices=true");
+  const earlyState = new URL(early.headers.get("location")).searchParams;
+  const cliParams = new URLSearchParams({
+    state: randomUUID(),
+    port: "52800",
+    challenge: "X".repeat(43),
+  });
+  for (let i = 0; i < 130; i++) {
+    const route = i % 2 ? "/auth/login" : "/auth/cli?" + cliParams;
+    const headers = i % 3 ? { "X-Real-IP": "192.0.2.5" } : {};
+    const res = await request(route, "", "GET", undefined, headers);
+    assert.equal(res.status, 303);
+    cookie(res, "outpost_login");
+  }
+  const earlyCode = randomUUID();
+  codes.set(earlyCode, { params: earlyState, sub: "alice" });
+  const earlyPath =
+    "/auth/callback?" +
+    new URLSearchParams({
+      code: earlyCode,
+      state: earlyState.get("state"),
+    });
+  const retry = () => request(earlyPath, cookie(early, "outpost_login"));
+  const race = await Promise.all([retry(), retry()]);
+  assert.deepEqual(race.map((r) => r.headers.get("location")).sort(), [
+    "/#/devices",
+    "/?auth=expired",
+  ]);
+  assert(!codes.has(earlyCode));
+
+  // Hold the mock token endpoint open. A busy callback should fail fast,
+  // leave the flow unconsumed and allow a retry once a slot is free.
+  const hold = Promise.withResolvers();
+  let waiting = 0;
+  const pending = Array.from({ length: 16 }, async () => {
+    const login = await request("/auth/login");
+    const params = new URL(login.headers.get("location")).searchParams;
+    const code = randomUUID();
+    codes.set(code, {
+      hold: () => {
+        waiting++;
+        return hold.promise;
+      },
+    });
+    const query = new URLSearchParams({ code, state: params.get("state") });
+    return request("/auth/callback?" + query, cookie(login, "outpost_login"));
+  });
+  const pair = await request("/auth/login?pair=1234-ABCD-5678");
+  const pairParams = new URL(pair.headers.get("location")).searchParams;
+  const pairCode = randomUUID();
+  codes.set(pairCode, { params: pairParams, sub: "alice" });
+  const pairCallback = () =>
+    request(
+      "/auth/callback?" +
+        new URLSearchParams({ code: pairCode, state: pairParams.get("state") }),
+      cookie(pair, "outpost_login"),
+    );
+  try {
+    for (let n = 0; waiting < 16 && n < 200; n++)
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(waiting, 16);
+    const busy = await pairCallback();
+    assert.equal(busy.status, 503);
+    assert.equal(busy.headers.get("retry-after"), "1");
+    assert(!busy.headers.has("set-cookie"));
+    assert(codes.has(pairCode));
+    assert.equal((await request("/auth/login")).status, 303);
+  } finally {
+    hold.resolve();
+    await Promise.all(pending);
+  }
+  assert.equal(
+    (await pairCallback()).headers.get("location"),
+    "/#/devices?code=1234ABCD5678",
+  );
   for (const err of [
     "state",
     "nonce",
