@@ -1,7 +1,7 @@
 # Gateway 权限检查与常驻转发服务
 
 `outpost-gateway` 包含三部分能力：
-1. `outpost-gateway serve`：常驻 WireGuard 出口守护进程，以只读方式定期加载控制台 SQLite 快照，对每个入站/回程 IPv4 数据包在内存中按设备与最新报备实时校验放行，经出口 TUN 交由宿主机内核转发与 NAT。
+1. `outpost-gateway serve`：常驻 WireGuard 出口守护进程，定期从控制台接收策略快照，对每个入站/回程 IPv4 数据包在内存中按设备与最新报备实时校验放行，经出口 TUN 交由宿主机内核转发与 NAT。
 2. `outpost-gateway public-key`：打印出口公钥，供填进控制台「设置 → 出口公钥」。私钥不存在时先生成 `0600` 权限的 `/etc/outpost/gateway.key`。
 3. `outpost-gateway check`：供本机管理员核对控制台 SQLite 中的一次授权决策，不操作网卡或防火墙。
 
@@ -13,17 +13,20 @@
 
 | 变量 | 默认 |
 |---|---|
-| `OUTPOST_GATEWAY_DB` | `/var/lib/outpost/outpost.sqlite3` |
+| `OUTPOST_GATEWAY_SOCKET_DIR` | systemd 配置为 `/run/outpost`，需与 Server 一致 |
+| `OUTPOST_GATEWAY_DB` | 手动启动且未配置套接字目录时，使用只读数据库 `/var/lib/outpost/outpost.sqlite3` |
 | `OUTPOST_GATEWAY_KEY` | systemd 凭据中的 `gateway.key`，否则 `/etc/outpost/gateway.key` |
 | `OUTPOST_GATEWAY_LISTEN` | `0.0.0.0:51820` |
 | `OUTPOST_GATEWAY_TUN` | `outpost0` |
 | `OUTPOST_GATEWAY_NAT_OUT` | 默认路由的网卡 |
 
-服务启动时要求 IPv4 转发已打开，停止时自动清理它创建的 nftables NAT 表。
+安装脚本创建专用组 `outpost-ipc`。两个 systemd 服务以不同的动态用户运行，共用该组访问 `/run/outpost` 下的策略和审计套接字。不要给其他账号加入这个组。升级时一并安装两个服务文件并重启。控制库目录仍为 0700，网关不需要访问控制库或 SSO 凭据。
+
+出口仍需监听 WireGuard UDP 端口。多网卡部署可在 `gateway.env` 中把 `OUTPOST_GATEWAY_LISTEN` 限定到对外提供服务的网卡地址。网关仅保留 `CAP_NET_ADMIN`，用于创建 TUN 和配置 nftables。服务启动时要求 IPv4 转发已打开，停止时自动清理它创建的 nftables NAT 表。
 
 出口隧道网段为 `10.126.0.0/16`（出口自身占 `10.126.0.1/16`，设备按 `devices.id` 确定性分配 `10.126.0.2` 起）。该网段避开了 Tailscale 使用的共享地址段。部署前应检查与现有局域网及 VPN 路由是否重叠。升级时请同步更新 Server、Gateway 与客户端，重启服务并刷新设备配置。设备地址由 ID 计算，无需迁移数据库或重新配对。
 
-出口逐包检查报备到期时间和源地址。账号禁用、设备撤销和手动撤销报备在下一次策略刷新时对两个方向生效。出口每秒尝试从 SQLite 读取一次快照，实际延迟还取决于查询耗时和调度。首次读取失败会阻止启动。运行中任何一次读取失败都会清空策略并断开所有设备，直到成功读取新快照后才允许仍有权限的设备重新握手。
+出口逐包检查报备到期时间和源地址。账号禁用、设备撤销和手动撤销报备在下一次策略刷新时对两个方向生效。出口每秒通过 `outpost.policy.sock` 获取有效设备和最近 24 小时的报备范围，保留已撤销或已到期的覆盖规则。单次读取超时为 1 秒，快照上限为 64 MiB，实际延迟还取决于查询耗时和调度。首次读取失败会阻止启动。运行中任何一次读取失败都会清空策略并断开所有设备，直到成功读取新快照后才允许仍有权限的设备重新握手。
 
 ## 权限检查 CLI（`check`）
 
