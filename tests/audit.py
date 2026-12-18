@@ -67,6 +67,31 @@ def api(path, data=None):
         return json.loads(r.read() or b"null")
 
 
+def check_submission_limits(db_path):
+    def submit(count, error=None):
+        try:
+            api("/api/v1/applications", {
+                "targets": ",".join(f"192.0.2.{n}" for n in range(1, count + 1)),
+                "reason": "quota", "hours": 1, "accepted_version": "v1",
+            })
+            assert error is None, error
+        except urllib.error.HTTPError as e:
+            assert (e.code, e.read().decode()) == error
+
+    submit(129, (400, "tooManyTargets"))
+    # The revoked target from the first submission still masks older rules.
+    for _ in range(7):
+        submit(128)
+    submit(127)
+    submit(1, (429, "targetQuotaExceeded"))
+    with sqlite3.connect(db_path) as db:
+        db.execute("""UPDATE applications SET accepted_at=accepted_at-86401,
+                      submitted_at=submitted_at-86401, expires_at=expires_at-86401""")
+    for _ in range(20):
+        submit(1)
+    submit(1, (429, "submissionRateLimit"))
+
+
 def audit():
     return api("/api/v1/audit")
 
@@ -218,6 +243,8 @@ with (
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(3)
             stream.connect(str(ipc / "outpost.policy.sock"))
+            hello = b'{"type":"resume","devices":[]}'
+            stream.sendall(struct.pack(">I", len(hello)) + hello)
             with stream.makefile("rb") as frame:
                 size, = struct.unpack(">I", frame.read(4))
                 policy = json.loads(frame.read(size))
@@ -263,6 +290,7 @@ with (
         assert [p for p, _, _ in received[before:]] == ["/logstores/test-store/shards/lb"]
         verify()
         assert len(audit()["flows"]) == 2
+        check_submission_limits(db_path)
         with sqlite3.connect(root / "outpost.sqlite3") as db:
             db.execute("DELETE FROM console_settings")
         try:

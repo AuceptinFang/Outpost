@@ -189,6 +189,10 @@ async function login(sub, error = "") {
     assert.equal(badCookie.headers.get("location"), "/?auth=expired");
     assert.equal(badCookie.headers.has("set-cookie"), false);
     assert(codes.has(code));
+    // A delayed callback from another tab must leave this flow intact.
+    const stale = await request("/auth/callback?state=older", browser);
+    assert.equal(stale.headers.get("location"), "/?auth=expired");
+    assert.equal(stale.headers.has("set-cookie"), false);
   }
   const cb = await request(path, browser);
   assert.equal(cb.status, 303);
@@ -359,9 +363,55 @@ try {
       401,
     );
     assert.equal(
-      (await request("/api/v1/settings", cookie, "PUT", all.settings, old)).status,
+      (await request("/api/v1/settings", cookie, "PUT", all.settings, old))
+        .status,
       401,
     );
+  }
+  {
+    const grantForCli = async () => {
+      const verifier = randomUUID() + randomUUID();
+      const challenge = createHash("sha256")
+        .update(verifier)
+        .digest("base64url");
+      const query = new URLSearchParams({
+        port: "52800",
+        state: randomUUID(),
+        challenge,
+      });
+      const redirect = await request("/auth/cli?" + query, admin);
+      const grant = new URL(redirect.headers.get("location")).searchParams.get(
+        "grant",
+      );
+      assert(grant);
+      return { grant, verifier };
+    };
+    const register = (auth, key) =>
+      request(
+        "/api/v1/client/register",
+        "",
+        "POST",
+        {
+          ...auth,
+          name: "test-cli",
+          platform: "linux",
+          public_key: Buffer.alloc(32, key).toString("base64"),
+        },
+        { "X-Real-IP": "192.0.2.5" },
+      );
+    const first = await grantForCli();
+    assert.equal((await register(first, 10)).status, 200);
+    const second = await grantForCli();
+    assert.equal((await register(second, 10)).status, 409);
+    const pending = await (await register({}, 13)).json();
+    assert.equal((await register(second, 13)).status, 409);
+    const preview = await request("/api/v1/devices/preview", admin, "POST", {
+      code: pending.code,
+    });
+    assert.equal(preview.status, 200);
+    // A failed transaction does not discard the pending CLI grant.
+    assert.equal((await register(second, 11)).status, 200);
+    assert.equal((await register(second, 12)).status, 401);
   }
   if (process.env.TEST_DEVICES) {
     const { testDevices } = await import("../web/tests/devices.mjs");

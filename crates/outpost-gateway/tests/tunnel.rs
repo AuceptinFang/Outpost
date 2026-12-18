@@ -166,6 +166,8 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
     let mut client = Tunn::new(client_secret, gw_pub, None, Some(25), 1, None);
     handshake(&mut client, &mut gateway, client_addr, now);
 
+    assert!(gateway.audit.take_activity().is_empty());
+
     // 3. Allowed outbound packet reaches gateway TUN intact.
     let outbound = build_ipv4_udp(client_ip, allowed_narrow, b"hello-outpost");
     let TunnResult::WriteToNetwork(enc) = client.encapsulate(&outbound, &mut buf) else {
@@ -188,6 +190,8 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
     };
     assert_eq!(dec_reply, reply.as_slice());
     assert_eq!(gateway.stats().tx_packets, 1);
+
+    assert_eq!(gateway.audit.take_activity(), vec![(1, now)]);
 
     // 5. Spoofed source IP is dropped even over an authenticated WireGuard session.
     let spoofed = build_ipv4_udp(tunnel_ipv4(98).unwrap(), allowed_narrow, b"spoof");
@@ -218,15 +222,17 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
     );
     assert!(gateway.handle_tun(&reply, after_narrow).is_none());
 
+    assert!(gateway.audit.take_activity().is_empty());
     let upper_pkt = build_ipv4_udp(client_ip, allowed_upper, b"still-valid");
     let TunnResult::WriteToNetwork(enc_upper) = client.encapsulate(&upper_pkt, &mut buf) else {
         panic!("expected encrypted upper packet");
     };
     assert_eq!(
         gateway.handle_udp(client_addr, enc_upper, after_narrow),
-        vec![RouterAction::SendTun(upper_pkt)]
+        vec![RouterAction::SendTun(upper_pkt.clone())]
     );
 
+    assert_eq!(gateway.audit.take_activity(), vec![(1, after_narrow)]);
     let (rows, dropped) = gateway.audit.take();
     assert_eq!(dropped, 0);
     let count = |ip: Ipv4Addr, action| {
@@ -245,13 +251,41 @@ async fn end_to_end_wireguard_forwarding_enforces_policy_spoofing_and_revocation
     assert_eq!(count(unreported, Deny), 1);
     assert_eq!(count(allowed_upper, Allow), 1);
 
-    // 8. Revoking the device immediately evicts the WireGuard peer on policy sync.
+    // A user replacement changes both directions on the next packet without
+    // tearing down the existing tunnel or affecting unrelated scopes.
+    use outpost_audit::policy::{GatewayPolicy, Scope};
+    let reply_upper = build_ipv4_udp(allowed_upper, client_ip, b"reply");
+    assert!(gateway.handle_tun(&reply_upper, after_narrow).is_some());
+    gateway.apply_policy(Scope::User(2), PolicySnapshot::default());
+    assert!(gateway.handle_tun(&reply_upper, after_narrow).is_some());
+    sqlx::query("UPDATE applications SET invalidated_at=? WHERE id=10")
+        .bind(now)
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let scope = Scope::User(1);
+    let update = GatewayPolicy::load_scope(&mut db, scope).await.unwrap();
+    gateway.apply_policy(scope, PolicySnapshot::from_policy(update));
+    assert_eq!(gateway.peer_count(), 1);
+    assert!(gateway.handle_tun(&reply_upper, after_narrow).is_none());
+    let TunnResult::WriteToNetwork(packet) = client.encapsulate(&upper_pkt, &mut buf) else {
+        panic!("expected encrypted packet");
+    };
+    assert!(
+        gateway
+            .handle_udp(client_addr, packet, after_narrow)
+            .is_empty()
+    );
+
+    // Revoking the device immediately evicts its WireGuard peer.
     sqlx::query("UPDATE devices SET revoked_at = ? WHERE id = 1")
         .bind(after_narrow)
         .execute(&mut db)
         .await
         .unwrap();
-    gateway.sync_policy(PolicySnapshot::load(&mut db).await.unwrap());
+    let scope = Scope::Device(1);
+    let update = GatewayPolicy::load_scope(&mut db, scope).await.unwrap();
+    gateway.apply_policy(scope, PolicySnapshot::from_policy(update));
     assert_eq!(gateway.peer_count(), 0);
 
     let TunnResult::WriteToNetwork(enc_after_revoke) = client.encapsulate(&outbound, &mut buf)

@@ -1,11 +1,11 @@
-//! Point-in-time policy snapshot loaded from the control database for O(1)
+//! Point-in-time policy snapshot with a per-user address index for logarithmic
 //! per-packet enforcement in the gateway data plane.
 use crate::{Decision, Denial};
-use outpost_audit::policy::GatewayPolicy;
+use outpost_audit::policy::{GatewayPolicy, Scope};
 use outpost_protocol::{Range, device::tunnel_ipv4, is_public};
 use sqlx::SqliteConnection;
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, Ipv4Addr},
 };
 
@@ -17,12 +17,33 @@ pub struct ActiveDevice {
     pub tunnel_ip: Ipv4Addr,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct Report {
     id: i64,
     expires_at: i64,
     invalidated_at: Option<i64>,
-    ranges: Vec<Range>,
+}
+
+// Each entry applies until the next boundary. None marks a gap between reports.
+#[derive(Clone, Debug, Default)]
+struct Reports(BTreeMap<u128, Option<Report>>);
+
+impl Reports {
+    fn lookup(&self, address: u128) -> Option<Report> {
+        self.0.range(..=address).next_back().and_then(|(_, r)| *r)
+    }
+
+    fn overlay(&mut self, range: Range, report: Report) {
+        // IPv4 lies strictly below u128::MAX in the shared address encoding.
+        let start = range.first();
+        let end = range.last() + 1;
+        let after = self.lookup(end);
+        while let Some((&key, _)) = self.0.range(start..end).next() {
+            self.0.remove(&key);
+        }
+        self.0.insert(start, Some(report));
+        self.0.insert(end, after);
+    }
 }
 
 /// Consistent read-only snapshot of active devices and their users' reports.
@@ -30,7 +51,7 @@ struct Report {
 pub struct PolicySnapshot {
     pub audit_window: Option<std::num::NonZeroU32>,
     devices: HashMap<i64, ActiveDevice>,
-    reports: HashMap<i64, Vec<Report>>,
+    reports: HashMap<i64, Reports>,
 }
 
 impl PolicySnapshot {
@@ -63,24 +84,22 @@ impl PolicySnapshot {
             );
         }
 
-        let mut reports: HashMap<i64, Vec<Report>> = HashMap::new();
-        for row in target_rows {
-            let Some(range) = Range::from_bytes(&row.network, row.prefix) else {
+        // SQL returns newest first. Overlay oldest first so a later report
+        // always wins, including when it has since expired or been revoked.
+        let mut reports: HashMap<i64, Reports> = HashMap::new();
+        for row in target_rows.into_iter().rev() {
+            let Some(range) = Range::from_bytes(&row.network, row.prefix).filter(Range::is_v4)
+            else {
                 continue;
             };
-            let list = reports.entry(row.user_id).or_default();
-            if let Some(last) = list.last_mut()
-                && last.id == row.application_id
-            {
-                last.ranges.push(range);
-            } else {
-                list.push(Report {
+            reports.entry(row.user_id).or_default().overlay(
+                range,
+                Report {
                     id: row.application_id,
                     expires_at: row.expires_at,
                     invalidated_at: row.invalidated_at,
-                    ranges: vec![range],
-                });
-            }
+                },
+            );
         }
 
         Self {
@@ -88,6 +107,33 @@ impl PolicySnapshot {
             reports,
             audit_window,
         }
+    }
+
+    // Move out retired reports for destruction off the packet loop.
+    pub fn replace(&mut self, scope: Scope, mut update: Self) -> Self {
+        match scope {
+            Scope::Full => return std::mem::replace(self, update),
+            Scope::User(id) => {
+                self.devices.retain(|_, d| d.user_id != id);
+                self.devices.extend(update.devices.drain());
+                let old = self.reports.remove(&id);
+                if let Some(rows) = update.reports.remove(&id) {
+                    self.reports.insert(id, rows);
+                }
+                if let Some(rows) = old {
+                    update.reports.insert(id, rows);
+                }
+            }
+            Scope::Device(id) => {
+                self.devices.remove(&id);
+                if let Some(device) = update.devices.remove(&id) {
+                    self.devices.insert(id, device);
+                }
+            }
+            Scope::Settings => self.audit_window = update.audit_window,
+            Scope::Heartbeat => {}
+        }
+        update
     }
 
     pub fn devices(&self) -> impl Iterator<Item = &ActiveDevice> {
@@ -101,7 +147,7 @@ impl PolicySnapshot {
     /// Evaluate authorization for one destination at Unix timestamp `now`.
     pub fn decide(&self, user_id: i64, device_id: i64, destination: IpAddr, now: i64) -> Decision {
         let target = Range::host(destination);
-        if !is_public(&target) {
+        if destination.is_ipv6() || !is_public(&target) {
             return Decision::Deny {
                 reason: Denial::InvalidDestination,
             };
@@ -116,31 +162,24 @@ impl PolicySnapshot {
                 reason: Denial::InactiveIdentity,
             };
         }
-        let Some(user_reports) = self.reports.get(&user_id) else {
-            return Decision::Deny {
+        match self
+            .reports
+            .get(&user_id)
+            .and_then(|index| index.lookup(target.first()))
+        {
+            None => Decision::Deny {
                 reason: Denial::NoApplication,
-            };
-        };
-        for report in user_reports {
-            if report.ranges.iter().any(|r| r.contains(&target)) {
-                if report.invalidated_at.is_some() {
-                    return Decision::Deny {
-                        reason: Denial::Invalidated,
-                    };
-                }
-                if report.expires_at > now {
-                    return Decision::Allow {
-                        application_id: report.id,
-                        expires_at: report.expires_at,
-                    };
-                }
-                return Decision::Deny {
-                    reason: Denial::Expired,
-                };
-            }
-        }
-        Decision::Deny {
-            reason: Denial::NoApplication,
+            },
+            Some(r) if r.invalidated_at.is_some() => Decision::Deny {
+                reason: Denial::Invalidated,
+            },
+            Some(r) if r.expires_at <= now => Decision::Deny {
+                reason: Denial::Expired,
+            },
+            Some(r) => Decision::Allow {
+                application_id: r.id,
+                expires_at: r.expires_at,
+            },
         }
     }
 }

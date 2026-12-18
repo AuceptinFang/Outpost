@@ -17,6 +17,9 @@ const LOCAL_ISSUER: &str = "urn:outpost:local";
 const AGREEMENT: &str = "v1";
 /// Host names per report, and how long all their lookups may take together.
 const MAX_HOSTS: usize = 16;
+const TARGETS_PER_REPORT: usize = 128;
+const TARGETS_PER_DAY: i64 = 1024;
+const REPORTS_PER_MINUTE: i64 = 20;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn router() -> Router<SqlitePool> {
@@ -97,11 +100,9 @@ struct Device {
     user_id: i64,
     name: String,
     platform: String,
-    last_seen_at: Option<i64>,
-    #[sqlx(skip)]
-    online: bool,
-    #[serde(skip)]
-    online_until: Option<i64>,
+    last_sync_at: Option<i64>,
+    last_proxy_at: Option<i64>,
+    paused: bool,
     registered_at: i64,
     revoked_at: Option<i64>,
 }
@@ -167,7 +168,6 @@ fn cursor<T>(items: &mut Vec<T>, limit: usize, id: impl Fn(&T) -> i64) -> Option
 async fn snapshot(
     State(pool): State<SqlitePool>,
     Extension(viewer): Extension<Viewer>,
-    Extension(changes): Extension<Changes>,
     Query(page): Query<Page>,
 ) -> Api<Json<Snapshot>> {
     let limit = page.limit.unwrap_or(100);
@@ -256,27 +256,17 @@ async fn snapshot(
     if matches!(page.section, Section::All | Section::Devices) {
         let query = match scope {
             Some(id) => sqlx::query_as(
-                "SELECT id,user_id,registered_at,revoked_at,name,platform,last_seen_at,online_until
+                "SELECT id,user_id,registered_at,revoked_at,name,platform,last_sync_at,last_proxy_at,paused
                 FROM devices WHERE user_id=? AND id<? ORDER BY id DESC LIMIT ?",
             )
             .bind(id),
             None => sqlx::query_as(
-                "SELECT id,user_id,registered_at,revoked_at,name,platform,last_seen_at,online_until
+                "SELECT id,user_id,registered_at,revoked_at,name,platform,last_sync_at,last_proxy_at,paused
                 FROM devices WHERE id<? ORDER BY id DESC LIMIT ?",
             ),
         };
         devices = query.bind(before).bind(fetch).fetch_all(&mut *tx).await?;
         next.devices = cursor(&mut devices, limit, |d| d.id);
-        for d in &mut devices {
-            if let Some(until) = d.online_until
-                && d.revoked_at.is_none()
-            {
-                let seen = changes.seen(d.id);
-                d.last_seen_at = d.last_seen_at.max(seen);
-                d.online =
-                    until > now || seen.is_some_and(|t| t + crate::devices::ONLINE_SECONDS > now);
-            }
-        }
     }
     let mut events: Vec<Event> = vec![];
     if viewer.admin && matches!(page.section, Section::All | Section::Events) {
@@ -350,7 +340,9 @@ async fn operator(conn: &mut SqliteConnection, viewer: &Viewer) -> Api<i64> {
 }
 
 pub(crate) async fn finish(
-    mut tx: Transaction<'_, Sqlite>,
+    mut tx: Transaction<'static, Sqlite>,
+    changes: Changes,
+    change: Change,
     actor: i64,
     action: &str,
     object: i64,
@@ -361,7 +353,14 @@ pub(crate) async fn finish(
         .bind(object)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
+    // A disconnected HTTP caller must not cancel notification after commit.
+    tokio::spawn(async move {
+        tx.commit().await?;
+        let _ = changes.send(change);
+        Ok::<_, sqlx::Error>(())
+    })
+    .await
+    .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))??;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -385,11 +384,13 @@ async fn update_settings(
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
-    let gateway_changed: bool = sqlx::query_scalar(
-        "SELECT gateway_endpoint<>? OR gateway_public_key<>? FROM console_settings WHERE id=1",
+    let (gateway_changed, audit_changed): (bool, bool) = sqlx::query_as(
+        "SELECT gateway_endpoint<>? OR gateway_public_key<>?, audit_minutes<>?
+         FROM console_settings WHERE id=1",
     )
     .bind(&s.gateway_endpoint)
     .bind(&s.gateway_public_key)
+    .bind(s.audit_minutes)
     .fetch_one(&mut *tx)
     .await?;
     let changed = sqlx::query(
@@ -414,11 +415,25 @@ async fn update_settings(
             .execute(&mut *tx)
             .await?;
     }
-    let status = finish(tx, actor, "settings", s.revision + 1).await?;
     if gateway_changed {
-        changes.send(Change::Settings);
+        return finish(tx, changes, Change::Settings, actor, "settings", s.revision + 1).await;
     }
-    Ok(status)
+    sqlx::query("INSERT INTO console_events(actor_id,action,object_id) VALUES(?,?,?)")
+        .bind(actor)
+        .bind("settings")
+        .bind(s.revision + 1)
+        .execute(&mut *tx)
+        .await?;
+    tokio::spawn(async move {
+        tx.commit().await?;
+        if audit_changed {
+            changes.notify_gateway(Change::Settings);
+        }
+        Ok::<_, sqlx::Error>(())
+    })
+    .await
+    .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))??;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -449,8 +464,8 @@ async fn submit(
             Target::Host(name) => names.push(name),
         }
     }
-    if names.len() > MAX_HOSTS {
-        return Err(Error(StatusCode::BAD_REQUEST, "invalidCidr"));
+    if names.len() > MAX_HOSTS || blocks.len() + names.len() > TARGETS_PER_REPORT {
+        return Err(Error(StatusCode::BAD_REQUEST, "tooManyTargets"));
     }
     let reason = body.reason.trim();
     if reason.is_empty() || reason.chars().count() > 500 {
@@ -462,6 +477,9 @@ async fn submit(
     // Resolve before the transaction so no lookup holds the database.
     let hosts = resolve(&names).await?;
     blocks.extend(hosts.iter().flat_map(|(_, found)| found.iter().copied()));
+    if blocks.len() > TARGETS_PER_REPORT {
+        return Err(Error(StatusCode::BAD_REQUEST, "tooManyTargets"));
+    }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let actor = operator(&mut tx, &viewer).await?;
     let max_hours: u32 = sqlx::query_scalar("SELECT max_hours FROM console_settings WHERE id=1")
@@ -469,6 +487,29 @@ async fn submit(
         .await?;
     if !(1..=max_hours).contains(&body.hours) {
         return Err(Error(StatusCode::BAD_REQUEST, "invalidHours"));
+    }
+    // Count inside the write transaction. Expired/revoked overlays are still
+    // sent for 24h, so revocation must not free their slots prematurely.
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM applications WHERE user_id=? AND submitted_at>unixepoch()-60",
+    )
+    .bind(actor)
+    .fetch_one(&mut *tx)
+    .await?;
+    if recent >= REPORTS_PER_MINUTE {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "submissionRateLimit"));
+    }
+    let used: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM (SELECT 1 FROM applications a INDEXED BY applications_by_user
+         JOIN application_targets t ON t.application_id=a.id
+         WHERE a.user_id=? AND a.submitted_at>unixepoch()-86400 LIMIT ?)",
+    )
+    .bind(actor)
+    .bind(TARGETS_PER_DAY)
+    .fetch_one(&mut *tx)
+    .await?;
+    if used + blocks.len() as i64 > TARGETS_PER_DAY {
+        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "targetQuotaExceeded"));
     }
     let id=sqlx::query("INSERT INTO applications(user_id,reason,agreement_version,accepted_at,submitted_at,expires_at)
         VALUES(?,?,?,unixepoch(),unixepoch(),unixepoch()+?)")
@@ -496,9 +537,7 @@ async fn submit(
         }
     }
     crate::audit::report(&mut tx, targets, id, actor, "submitted").await?;
-    let status = finish(tx, actor, "submitted", id).await?;
-    let _ = changes.send(Change::User(actor));
-    Ok(status)
+    finish(tx, changes, Change::User(actor), actor, "submitted", id).await
 }
 
 /// Resolve every name once. Only IPv4 answers can become report targets.
@@ -549,9 +588,7 @@ async fn revoke(
     .await?
     .ok_or(Error(StatusCode::CONFLICT, "stale"))?;
     crate::audit::report(&mut tx, targets, id, actor, "revoked").await?;
-    let status = finish(tx, actor, "revoked", id).await?;
-    let _ = changes.send(Change::User(owner));
-    Ok(status)
+    finish(tx, changes, Change::User(owner), actor, "revoked", id).await
 }
 
 #[derive(Deserialize)]
@@ -585,15 +622,15 @@ async fn user_status(
     if changed.rows_affected() != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale"));
     }
-    let status = finish(
+    finish(
         tx,
+        changes,
+        Change::User(id),
         actor,
         if body.disabled { "disabled" } else { "enabled" },
         id,
     )
-    .await?;
-    let _ = changes.send(Change::User(id));
-    Ok(status)
+    .await
 }
 
 #[tokio::test]
@@ -620,7 +657,6 @@ async fn pages_are_scoped_before_loading_targets() -> anyhow::Result<()> {
                 local: false,
                 admin,
             }),
-            Extension(Changes::new(2)),
             Query(Page {
                 section,
                 before,

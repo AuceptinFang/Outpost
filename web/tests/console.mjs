@@ -71,11 +71,33 @@ try {
   await page.goto(url);
   await see("暂无路由规则");
   await capture("home");
-  await page.getByRole("link", { name: "流量审计", exact: true }).first().click();
+  await page
+    .getByRole("link", { name: "流量审计", exact: true })
+    .first()
+    .click();
   await see("暂无流量记录");
   await capture("audit");
   await page.getByLabel("审计结果").selectOption("deny");
   await see("没有匹配的流量记录");
+  await page.route("**/api/v1/audit?action=allow", async (route) => {
+    const response = await route.fetch();
+    const report = await response.json();
+    report.flows = [
+      {
+        id: 1,
+        user_id: 1,
+        window_start: 1200,
+        window_seconds: 1200,
+        dest_ip: "0.0.0.0",
+        action: "allow",
+        bytes: 100,
+        packets: 1,
+      },
+    ];
+    await route.fulfill({ response, json: report });
+  });
+  await page.getByLabel("审计结果").selectOption("allow");
+  await see("其他目标（汇总）");
   await page.getByRole("link", { name: "设置", exact: true }).first().click();
   await page.getByLabel("单次最长时长").fill("12");
   await page.getByLabel("默认有效时长").fill("6");

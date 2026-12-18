@@ -166,6 +166,7 @@ impl Daemon {
             StatusCode::UNAUTHORIZED => bail!("登录授权已失效，请重新执行 up"),
             StatusCode::FORBIDDEN => bail!("管理员已关闭设备注册"),
             StatusCode::NOT_FOUND => bail!("服务端未开启 OIDC 设备注册"),
+            StatusCode::INSUFFICIENT_STORAGE => bail!("隧道地址池已满，请联系管理员"),
             status => bail!("注册失败，HTTP {status}"),
         }
         let p: Pairing = decode(response, 4096).await?;

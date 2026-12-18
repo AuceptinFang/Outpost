@@ -209,3 +209,31 @@ async fn cli_denies_on_error_and_leaves_database_unchanged() -> TestResult {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn packet_index_matches_sql_across_overlaps_gaps_and_revocations() -> TestResult {
+    use outpost_gateway::policy::PolicySnapshot;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("control.db");
+    let mut db = seed(&path).await?;
+    for update in [
+        "UPDATE applications SET expires_at=unixepoch()-1 WHERE id=2",
+        "UPDATE applications SET invalidated_at=unixepoch() WHERE id=2",
+        // The newer /24 overwrites both older halves, including a revoked one.
+        "UPDATE applications SET submitted_at=unixepoch(),expires_at=unixepoch()+30 WHERE id=3;
+         INSERT INTO application_targets(application_id,network,last,prefix)
+         SELECT 3, network,last,prefix FROM application_targets WHERE application_id=1 AND prefix=120",
+    ] {
+        sqlx::raw_sql(update).execute(&mut db).await?;
+        let snapshot = PolicySnapshot::load(&mut db).await?;
+        let now = sqlx::query_scalar("SELECT unixepoch()").fetch_one(&mut db).await?;
+        for address in [
+            "192.0.1.255", "192.0.2.0", "192.0.2.127", "192.0.2.128", "192.0.2.255",
+            "192.0.3.0", "203.0.113.0", "203.0.113.1", "203.0.113.2", "::ffff:192.0.2.1",
+        ] {
+            let ip = address.parse()?;
+            assert_eq!(snapshot.decide(1, 10, ip, now), check(&path, 1, 10, ip).await?, "{address}");
+        }
+    }
+    Ok(())
+}

@@ -2,6 +2,8 @@
 mod delivery;
 #[cfg(unix)]
 mod ingest;
+#[cfg(unix)]
+mod policy;
 use crate::{
     auth::Viewer,
     console::{Api, Error},
@@ -23,10 +25,14 @@ pub struct Targets {
     sls: bool,
 }
 
-pub fn start(pool: &SqlitePool, db: &Path) -> anyhow::Result<Targets> {
+pub fn start(
+    pool: &SqlitePool,
+    db: &Path,
+    changes: crate::devices::Changes,
+) -> anyhow::Result<Targets> {
     let targets = delivery::start(pool)?;
     #[cfg(unix)]
-    ingest::listen(pool.clone(), db.with_extension("audit.sock"), targets)?;
+    ingest::listen(pool.clone(), db.with_extension("audit.sock"), targets, changes)?;
     let pool = pool.clone();
     tokio::spawn(async move {
         loop {

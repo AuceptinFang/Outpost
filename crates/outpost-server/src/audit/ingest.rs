@@ -14,7 +14,17 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
-pub(super) fn listen(pool: SqlitePool, path: PathBuf, targets: Targets) -> Result<()> {
+enum Service {
+    Audit(Targets),
+    Policy(crate::devices::Changes),
+}
+
+pub(super) fn listen(
+    pool: SqlitePool,
+    path: PathBuf,
+    targets: Targets,
+    changes: crate::devices::Changes,
+) -> Result<()> {
     if let Some(dir) = std::env::var_os("OUTPOST_GATEWAY_SOCKET_DIR") {
         let dir = PathBuf::from(dir);
         ensure!(
@@ -27,14 +37,24 @@ pub(super) fn listen(pool: SqlitePool, path: PathBuf, targets: Targets) -> Resul
             "unsafe gateway socket directory"
         );
         let group = Some(meta.gid());
-        bind(pool.clone(), dir.join("outpost.policy.sock"), group, None)?;
-        bind(pool, dir.join("outpost.audit.sock"), group, Some(targets))
+        bind(
+            pool.clone(),
+            dir.join("outpost.policy.sock"),
+            group,
+            Service::Policy(changes),
+        )?;
+        bind(
+            pool,
+            dir.join("outpost.audit.sock"),
+            group,
+            Service::Audit(targets),
+        )
     } else {
-        bind(pool, path, None, Some(targets))
+        bind(pool, path, None, Service::Audit(targets))
     }
 }
 
-fn bind(pool: SqlitePool, path: PathBuf, group: Option<u32>, audit: Option<Targets>) -> Result<()> {
+fn bind(pool: SqlitePool, path: PathBuf, group: Option<u32>, service: Service) -> Result<()> {
     if let Ok(info) = fs::symlink_metadata(&path) {
         ensure!(info.file_type().is_socket(), "audit path occupied");
         match std::os::unix::net::UnixStream::connect(&path) {
@@ -54,6 +74,7 @@ fn bind(pool: SqlitePool, path: PathBuf, group: Option<u32>, audit: Option<Targe
         fs::Permissions::from_mode(if group.is_some() { 0o660 } else { 0o600 }),
     )?;
     tokio::spawn(async move {
+        let slots = std::sync::Arc::new(tokio::sync::Semaphore::new(4));
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 tokio::time::sleep(Duration::from_secs(1)).await;
@@ -64,34 +85,35 @@ fn bind(pool: SqlitePool, path: PathBuf, group: Option<u32>, audit: Option<Targe
             }) {
                 continue;
             }
-            let serve = async {
-                if let Some(targets) = audit {
-                    receive(&pool, &mut stream, targets).await
-                } else {
-                    send_policy(&pool, &mut stream).await
+            match &service {
+                Service::Policy(changes) => {
+                    let Ok(slot) = slots.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let changes = changes.subscribe_gateway();
+                    let options = pool.connect_options();
+                    tokio::spawn(async move {
+                        let _slot = slot;
+                        if let Err(error) = super::policy::serve(&options, stream, changes).await {
+                            eprintln!("policy stream ended: {error}");
+                        }
+                    });
                 }
-            };
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(5), serve).await,
-                Ok(Ok(()))
-            ) {
-                eprintln!("gateway IPC failed on {}", path.display());
+                Service::Audit(targets) => {
+                    if !matches!(
+                        tokio::time::timeout(
+                            Duration::from_secs(5),
+                            receive(&pool, &mut stream, *targets)
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        eprintln!("gateway IPC failed on {}", path.display());
+                    }
+                }
             }
         }
     });
-    Ok(())
-}
-
-async fn send_policy(pool: &SqlitePool, stream: &mut UnixStream) -> Result<()> {
-    use outpost_audit::policy::{GatewayPolicy, MAX_POLICY_BYTES};
-    let policy = {
-        let mut conn = pool.acquire().await?;
-        GatewayPolicy::load(&mut conn).await?
-    };
-    let data = serde_json::to_vec(&policy)?;
-    ensure!(data.len() <= MAX_POLICY_BYTES, "policy exceeds frame limit");
-    stream.write_u32(data.len() as u32).await?;
-    stream.write_all(&data).await?;
     Ok(())
 }
 
@@ -119,10 +141,12 @@ fn sls_cutoff(start: i64, width: u32, received: i64) -> Result<i64> {
 async fn persist(pool: &SqlitePool, batch: Batch, targets: Targets) -> Result<()> {
     let mut batch_bytes = [0; 16];
     ensure!(
-        batch.rows.len() <= BATCH_SIZE && hex::decode_to_slice(&batch.id, &mut batch_bytes).is_ok(),
+        batch.rows.len() <= BATCH_SIZE
+            && batch.activity.len() <= BATCH_SIZE
+            && hex::decode_to_slice(&batch.id, &mut batch_bytes).is_ok(),
         "invalid batch"
     );
-    if batch.rows.is_empty() && batch.dropped_packets == 0 {
+    if batch.rows.is_empty() && batch.activity.is_empty() && batch.dropped_packets == 0 {
         sqlx::query("UPDATE audit_status SET gateway_seen=unixepoch() WHERE id=1")
             .execute(pool)
             .await?;
@@ -151,6 +175,21 @@ async fn persist(pool: &SqlitePool, batch: Batch, targets: Targets) -> Result<()
     .bind(i64::try_from(batch.dropped_packets)?)
     .fetch_one(&mut *tx)
     .await?;
+    if !batch.activity.is_empty() {
+        // Keep the packet timestamp across delayed delivery. Older batches
+        // cannot move it backwards, and device IDs stay out of SLS events.
+        sqlx::query(
+            "UPDATE devices SET last_proxy_at=a.at
+             FROM (SELECT json_extract(value,'$[0]') AS device, json_extract(value,'$[1]') AS at
+                   FROM json_each(?)) AS a
+             WHERE devices.id=a.device AND a.at BETWEEN registered_at AND ?
+               AND a.at > coalesce(last_proxy_at,0)",
+        )
+        .bind(serde_json::to_string(&batch.activity)?)
+        .bind(received)
+        .execute(&mut *tx)
+        .await?;
+    }
     for (i, row) in batch.rows.into_iter().enumerate() {
         let b = row.bucket;
         let width = b.seconds.get();
@@ -208,5 +247,41 @@ fn sls_deadlines_follow_the_original_window_width() -> Result<()> {
     assert_eq!(sls_cutoff(1200, 1200, 3500)?, 3610);
     assert_eq!(sls_cutoff(1200, 60, 1205)?, 1270);
     assert!(sls_cutoff(i64::MAX, 1200, 1205).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn activity_is_per_device_and_does_not_change_sync_or_pause() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let pool = crate::db::open(&tmp.path().join("activity.db")).await?;
+    sqlx::raw_sql(
+        "INSERT INTO users(issuer,subject) VALUES ('test','user');
+         INSERT INTO devices(user_id,public_key,registered_at,paused,last_sync_at)
+         VALUES(1,randomblob(32),10,1,90),(1,randomblob(32),10,0,80);",
+    )
+    .execute(&pool)
+    .await?;
+    let targets = Targets {
+        webhook: false,
+        sls: false,
+    };
+    for (id, at) in [(1, 100), (1, 105), (2, 95), (3, i64::MAX)] {
+        persist(
+            &pool,
+            Batch {
+                id: format!("{id:032x}"),
+                rows: vec![],
+                dropped_packets: 0,
+                activity: vec![(1, at)],
+            },
+            targets,
+        )
+        .await?;
+    }
+    let rows: Vec<(Option<i64>, i64, bool)> =
+        sqlx::query_as("SELECT last_proxy_at,last_sync_at,paused FROM devices ORDER BY id")
+            .fetch_all(&pool)
+            .await?;
+    assert_eq!(rows, vec![(Some(100), 90, true), (None, 80, false)]);
     Ok(())
 }

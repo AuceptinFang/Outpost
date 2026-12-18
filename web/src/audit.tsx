@@ -157,7 +157,15 @@ export function Audit({ data }: { data: Snapshot }) {
                   <TableCell className="hide-sm max-w-44 truncate">
                     <bdi title={user(f.user_id)}>{user(f.user_id)}</bdi>
                   </TableCell>
-                  <TableCell className="font-mono">{f.dest_ip}</TableCell>
+                  <TableCell>
+                    {f.dest_ip === "0.0.0.0" ? (
+                      <span title="包含超出审计配额的目标和未指定地址">
+                        其他目标（汇总）
+                      </span>
+                    ) : (
+                      <span className="font-mono">{f.dest_ip}</span>
+                    )}
+                  </TableCell>
                   <TableCell
                     className={
                       f.action === "deny" ? "text-destructive" : "text-primary"

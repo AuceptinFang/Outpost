@@ -37,6 +37,8 @@ type Client = CoreClient<
 const FLOW_TTL: Duration = Duration::from_secs(300);
 const MAX_REPLAYS: usize = 8192;
 const CLI_GRANT_TTL: u64 = 60;
+const MAX_CLI_GRANTS: usize = 4096;
+const MAX_CLI_GRANTS_PER_USER: usize = 8;
 const MAX_SESSION: i64 = 8 * 3600;
 const SESSION: &str = "outpost_session";
 const FLOW: &str = "outpost_login";
@@ -96,6 +98,7 @@ impl Replays {
 }
 
 struct CliGrant {
+    reserved: bool,
     user_id: i64,
     challenge: String,
     start: Instant,
@@ -111,7 +114,7 @@ struct Provider {
     started: Instant,
     replays: Mutex<Replays>,
     exchanges: tokio::sync::Semaphore,
-    cli_grants: Mutex<HashMap<String, CliGrant>>,
+    cli_grants: Grants,
 }
 
 #[derive(Clone)]
@@ -250,7 +253,7 @@ impl Auth {
             started: Instant::now(),
             replays: Mutex::default(),
             exchanges: tokio::sync::Semaphore::new(16),
-            cli_grants: Mutex::new(HashMap::new()),
+            cli_grants: Grants::default(),
         };
         Ok(Self {
             pool,
@@ -262,21 +265,8 @@ impl Auth {
         self.provider.is_some()
     }
 
-    /// Consume a one-time PKCE CLI login grant issued by `/auth/cli`.
-    pub fn consume_cli_grant(&self, grant: &str, verifier: &str) -> Option<i64> {
-        let p = self.provider.as_deref()?;
-        if !(32..=128).contains(&verifier.len())
-            || !verifier
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
-        {
-            return None;
-        }
-        let mut grants = p.cli_grants.lock().ok()?;
-        grants.retain(|_, v| v.start.elapsed().as_secs() < CLI_GRANT_TTL);
-        let entry = grants.remove(grant)?;
-        let expected = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-        (entry.challenge == expected).then_some(entry.user_id)
+    pub fn reserve_cli_grant(&self, grant: String, verifier: &str) -> Option<GrantReservation> {
+        GrantReservation::reserve(&self.provider.as_ref()?.cli_grants, grant, verifier)
     }
 
     pub fn routes(&self) -> Router {
@@ -462,6 +452,88 @@ fn start_oidc(p: &Provider, landing: Landing) -> Response {
         .into_response()
 }
 
+type Grants = Arc<Mutex<HashMap<String, CliGrant>>>;
+
+// Keep the slot occupied until registration commits. A cancelled or failed
+// registration releases the reservation without competing for a free slot.
+pub struct GrantReservation {
+    grants: Grants,
+    grant: String,
+    committed: bool,
+}
+
+impl GrantReservation {
+    fn reserve(grants: &Grants, grant: String, verifier: &str) -> Option<Self> {
+        if !(32..=128).contains(&verifier.len())
+            || !verifier
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+        {
+            return None;
+        }
+        let mut entries = grants.lock().ok()?;
+        let entry = entries.get_mut(&grant)?;
+        if entry.reserved
+            || entry.start.elapsed().as_secs() >= CLI_GRANT_TTL
+            || entry.challenge != URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
+        {
+            return None;
+        }
+        entry.reserved = true;
+        Some(Self {
+            grants: grants.clone(),
+            grant,
+            committed: false,
+        })
+    }
+
+    pub fn user_id(&self) -> Option<i64> {
+        let entries = self.grants.lock().ok()?;
+        let entry = entries.get(&self.grant)?;
+        (entry.start.elapsed().as_secs() < CLI_GRANT_TTL).then_some(entry.user_id)
+    }
+
+    pub fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for GrantReservation {
+    fn drop(&mut self) {
+        if let Ok(mut grants) = self.grants.lock() {
+            if self.committed {
+                grants.remove(&self.grant);
+            } else if let Some(entry) = grants.get_mut(&self.grant) {
+                entry.reserved = false;
+            }
+        }
+    }
+}
+
+fn insert_cli_grant(
+    grants: &mut HashMap<String, CliGrant>,
+    grant: String,
+    entry: CliGrant,
+) -> Result<(), StatusCode> {
+    grants.retain(|_, v| v.reserved || v.start.elapsed().as_secs() < CLI_GRANT_TTL);
+    let full_user = grants
+        .values()
+        .filter(|g| g.user_id == entry.user_id)
+        .count()
+        >= MAX_CLI_GRANTS_PER_USER;
+    if full_user || grants.len() >= MAX_CLI_GRANTS {
+        let oldest = grants
+            .iter()
+            .filter(|(_, g)| !g.reserved && (!full_user || g.user_id == entry.user_id))
+            .min_by_key(|(_, g)| g.start)
+            .map(|(k, _)| k.clone())
+            .ok_or(StatusCode::TOO_MANY_REQUESTS)?;
+        grants.remove(&oldest);
+    }
+    grants.insert(grant, entry);
+    Ok(())
+}
+
 fn issue_cli_redirect(
     p: &Provider,
     user_id: i64,
@@ -473,19 +545,17 @@ fn issue_cli_redirect(
         .cli_grants
         .lock()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    grants.retain(|_, v| v.start.elapsed().as_secs() < CLI_GRANT_TTL);
-    if grants.len() >= 512 {
-        return Err(StatusCode::TOO_MANY_REQUESTS);
-    }
     let grant = CsrfToken::new_random_len(32).secret().clone();
-    grants.insert(
+    insert_cli_grant(
+        &mut grants,
         grant.clone(),
         CliGrant {
+            reserved: false,
             user_id,
             challenge,
             start: Instant::now(),
         },
-    );
+    )?;
     Ok(format!(
         "http://127.0.0.1:{port}/callback?grant={grant}&state={state}"
     ))
@@ -798,5 +868,53 @@ mod tests {
         assert_eq!(seen.0.len(), 1);
         assert!(!seen.consume(&fresh, FLOW_TTL));
         assert!(seen.0.is_empty());
+    }
+
+    fn grant(user_id: i64) -> CliGrant {
+        CliGrant {
+            reserved: false,
+            start: Instant::now(),
+            user_id,
+            challenge: URL_SAFE_NO_PAD.encode(Sha256::digest("v".repeat(43))),
+        }
+    }
+
+    #[test]
+    fn a_failed_registration_remains_retryable_when_the_user_quota_is_full() {
+        let grants = Grants::default();
+        let issue = |id: usize, user| {
+            insert_cli_grant(&mut grants.lock().unwrap(), id.to_string(), grant(user))
+        };
+        let reserve =
+            |id: usize| GrantReservation::reserve(&grants, id.to_string(), &"v".repeat(43));
+        issue(0, 7).unwrap();
+        assert!(GrantReservation::reserve(&grants, "0".into(), &"a".repeat(43)).is_none());
+        let in_flight = reserve(0).unwrap();
+        assert!(reserve(0).is_none());
+        for i in 1..MAX_CLI_GRANTS_PER_USER + 20 {
+            issue(i, 7).unwrap();
+        }
+        assert_eq!(grants.lock().unwrap().len(), MAX_CLI_GRANTS_PER_USER);
+        drop(in_flight);
+        let retry = reserve(0).unwrap();
+        assert_eq!(retry.user_id(), Some(7));
+        retry.commit();
+        assert!(reserve(0).is_none());
+    }
+
+    #[test]
+    fn full_set_of_in_flight_grants_is_isolated_to_the_account() {
+        let grants = Grants::default();
+        let mut held = Vec::new();
+        for i in 0..MAX_CLI_GRANTS_PER_USER {
+            insert_cli_grant(&mut grants.lock().unwrap(), i.to_string(), grant(1)).unwrap();
+            held.push(GrantReservation::reserve(&grants, i.to_string(), &"v".repeat(43)).unwrap());
+        }
+        let mut entries = grants.lock().unwrap();
+        assert_eq!(
+            insert_cli_grant(&mut entries, "more".into(), grant(1)),
+            Err(StatusCode::TOO_MANY_REQUESTS)
+        );
+        assert!(insert_cli_grant(&mut entries, "other".into(), grant(2)).is_ok());
     }
 }

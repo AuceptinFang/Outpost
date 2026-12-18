@@ -9,7 +9,7 @@ use boringtun::{
     noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon, rate_limiter::RateLimiter},
     x25519::{PublicKey, StaticSecret},
 };
-use outpost_audit::{Action, Bucket, Counters, DEFAULT_WINDOW};
+use outpost_audit::{Action, Bucket, Counters, DEFAULT_WINDOW, policy::Scope};
 use std::{
     collections::HashMap,
     net::{IpAddr, Ipv4Addr, SocketAddr},
@@ -116,6 +116,66 @@ impl GatewayEngine {
     /// Revoked or changed devices are immediately evicted.
     pub fn sync_policy(&mut self, snapshot: PolicySnapshot) {
         self.sync_shard(Arc::new(snapshot), |_| Some(0));
+    }
+
+    pub fn apply_policy(&mut self, scope: Scope, snapshot: PolicySnapshot) -> PolicySnapshot {
+        let affected = |device: &ActiveDevice| match scope {
+            Scope::User(id) => device.user_id == id,
+            Scope::Device(id) => device.device_id == id,
+            Scope::Full => true,
+            _ => false,
+        };
+        if matches!(scope, Scope::Settings | Scope::Heartbeat) {
+            return Arc::make_mut(&mut self.policy).replace(scope, snapshot);
+        }
+        let stale: Vec<u32> = self
+            .peers
+            .iter()
+            .filter_map(|(&idx, peer)| {
+                if !affected(&peer.device) {
+                    return None;
+                }
+                let current = snapshot.get_device(peer.device.device_id);
+                (current != Some(&peer.device)).then_some(idx)
+            })
+            .collect();
+        for idx in stale {
+            if let Some(peer) = self.peers.remove(&idx) {
+                self.by_pubkey.remove(&peer.device.public_key);
+                self.by_tunnel_ip.remove(&peer.device.tunnel_ip);
+            }
+        }
+
+        for device in snapshot.devices() {
+            if self.by_pubkey.contains_key(&device.public_key) {
+                continue;
+            }
+            let peer_pub = PublicKey::from(device.public_key);
+            if !self.secret.diffie_hellman(&peer_pub).was_contributory() {
+                continue;
+            }
+            let idx = self.alloc_index(0);
+            let tunn = Tunn::new(
+                self.secret.clone(),
+                peer_pub,
+                None,
+                None,
+                idx,
+                Some(self.tunnel_mac_verifier.clone()),
+            );
+            self.by_pubkey.insert(device.public_key, idx);
+            self.by_tunnel_ip.insert(device.tunnel_ip, idx);
+            self.peers.insert(
+                idx,
+                Peer {
+                    device: device.clone(),
+                    endpoint: None,
+                    tunn,
+                },
+            );
+        }
+
+        Arc::make_mut(&mut self.policy).replace(scope, snapshot)
     }
 
     /// Every device has one session owner for the lifetime of the worker group.
@@ -320,6 +380,7 @@ impl GatewayEngine {
                                 packet.len(),
                             );
                             if allowed {
+                                self.audit.active(peer.device.device_id, now);
                                 self.stats.rx_packets += 1;
                                 actions.push(RouterAction::SendTun(packet.to_vec()));
                             } else if spoofed {
@@ -381,6 +442,7 @@ impl GatewayEngine {
         let mut out = [0u8; MAX_PACKET];
         match peer.tunn.encapsulate(packet, &mut out) {
             TunnResult::WriteToNetwork(enc) => {
+                self.audit.active(peer.device.device_id, now);
                 self.stats.tx_packets += 1;
                 Some((endpoint, enc.to_vec()))
             }

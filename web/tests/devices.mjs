@@ -54,23 +54,30 @@ export async function testDevices({
   // adding test hooks to the server or exposing device credentials.
   let watches = 0;
   let syncs = 0;
+  let heartbeats = 0;
   let stream;
+  let upstreamStream;
+  let halfOpen;
   const proxy = createServer((req, res) => {
     if (req.url === "/api/v1/client/watch") {
       watches++;
       stream = res;
     }
     if (req.url === "/api/v1/client/sync") syncs++;
+    if (req.url === "/api/v1/client/heartbeat") heartbeats++;
     const upstream = forward(
       base + req.url,
       { method: req.method, headers: req.headers },
       (reply) => {
+        if (req.url === "/api/v1/client/watch") upstreamStream = reply;
         res.writeHead(reply.statusCode, reply.headers);
         reply.pipe(res);
       },
     );
     upstream.on("error", () => res.destroy());
-    res.on("close", () => upstream.destroy());
+    res.on("close", () => {
+      if (res !== halfOpen) upstream.destroy();
+    });
     req.pipe(upstream);
   });
   proxy.listen(0, "127.0.0.1");
@@ -141,9 +148,14 @@ export async function testDevices({
     assert.equal((await snapshot(other)).devices.length, 0);
     const revoke = "/api/v1/devices/" + device.device_id + "/revoke";
     assert.equal((await request(revoke, other, "POST")).status, 409);
-    assert((await snapshot(admin)).devices[0].online);
+    const active = (await snapshot(admin)).devices[0];
+    assert(active.last_sync_at && !active.paused);
+    assert.equal(active.last_proxy_at, null);
     assert.equal((await cli("down")).state, "paused");
-    assert.equal((await snapshot(alice)).devices[0].online, false);
+    const paused = (await snapshot(alice)).devices[0];
+    assert.equal(paused.paused, true);
+    assert.equal(paused.last_sync_at, active.last_sync_at);
+    assert.equal(paused.revoked_at, null);
     assert.equal((await cli("up")).config.device_id, device.device_id);
     assert.equal((await cli("stop")).state, "stopped");
     await delay(180);
@@ -153,16 +165,16 @@ export async function testDevices({
     assert.equal(resumed.policy_watch, true);
     // A heartbeat must neither reconnect nor download a new snapshot.
     const initialSyncs = syncs;
-    const seen = (await snapshot(alice)).devices[0].last_seen_at;
+    const seen = (await snapshot(alice)).devices[0].last_sync_at;
     await delay(26500);
     const idle = await cli("status");
     assert.equal(idle.last_sync, resumed.last_sync);
     assert.equal(idle.state, "synced");
     assert.equal(watches, before + 1);
     assert.equal(syncs, initialSyncs);
+    assert.equal(heartbeats, 0);
     assert(stream.headersSent);
-    const online = (await snapshot(alice)).devices[0];
-    assert(online.online && online.last_seen_at > seen);
+    assert.equal((await snapshot(alice)).devices[0].last_sync_at, seen);
     const currentSettings = (await snapshot(admin)).settings;
     assert.equal(
       (
@@ -233,7 +245,13 @@ export async function testDevices({
     console.log("One SSE connection across idle, submit, revoke and settings");
     // Commit a settings change in the reconnect gap. The initial SSE
     // version must trigger a sync even though the notification was missed.
-    stream.destroy();
+    // Leave the proxy's upstream open while the daemon switches connections.
+    // Both listeners may overlap until expiry or explicit revocation.
+    halfOpen = stream;
+    const previous = upstreamStream;
+    previous.unpipe(halfOpen);
+    previous.resume();
+    halfOpen.destroy();
     assert.equal(
       (
         await settings({
@@ -249,8 +267,11 @@ export async function testDevices({
     );
     assert.equal(watches, before + 2);
     assert.equal(syncs, initialSyncs + 4);
+    assert(!previous.readableEnded);
     await page.reload();
-    await page.getByText("在线", { exact: true }).waitFor();
+    await page.getByText("已授权", { exact: true }).waitFor();
+    await page.getByText("最近同步", { exact: true }).waitFor();
+    await page.getByText("最近代理活动", { exact: true }).waitFor();
     await page.setViewportSize({ width: 390, height: 844 });
     assert(
       await page.evaluate(
@@ -261,6 +282,7 @@ export async function testDevices({
     await button("确认撤销").click();
     await page.getByText("已撤销", { exact: true }).waitFor();
     await waitFor((s) => s.state === "revoked", 2500);
+    assert(previous.readableEnded, "revocation must end both streams");
     const pending = await cli("up", "--server", base);
     assert.notEqual(pending.public_key, up.public_key);
     assert.equal(

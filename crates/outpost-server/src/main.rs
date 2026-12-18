@@ -1,4 +1,5 @@
 //! Loopback-only Outpost control plane.
+mod admission;
 mod audit;
 mod auth;
 mod console;
@@ -24,9 +25,8 @@ async fn main() -> anyhow::Result<()> {
         .parse()?;
     let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?;
     let auth = auth::Auth::load(pool.clone(), listener.local_addr()?.port()).await?;
-    let targets = audit::start(&pool, &dir.join("outpost.sqlite3"))?;
     let changes = devices::Changes::new(2048);
-    changes.start(pool.clone());
+    let targets = audit::start(&pool, &dir.join("outpost.sqlite3"), changes.clone())?;
     let shutdown = changes.clone();
     let api = console::router().route("/api/v1/overview", get(overview));
     let mut app = auth.protect(api);
@@ -34,7 +34,7 @@ async fn main() -> anyhow::Result<()> {
         app = app.merge(devices::client_routes(auth.clone()));
     }
     let app = app
-        .layer(axum::Extension(changes.clone()))
+        .layer(axum::Extension(changes))
         .layer(axum::Extension(targets))
         .route("/livez", get(|| async { StatusCode::OK }))
         .route("/readyz", get(health))
@@ -50,7 +50,6 @@ async fn main() -> anyhow::Result<()> {
             shutdown.send(devices::Change::Shutdown);
         })
         .await?;
-    changes.flush(&pool, true).await?;
     pool.close().await;
     Ok(())
 }

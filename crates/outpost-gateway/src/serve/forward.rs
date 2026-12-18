@@ -1,4 +1,4 @@
-use super::{POLICY_MAX_AGE, TIMER_TICK, now_unix};
+use super::{TIMER_TICK, now_unix};
 use crate::audit::Reporter;
 use anyhow::{Result, bail};
 use outpost_gateway::{
@@ -11,7 +11,7 @@ use std::{
     io::{self, ErrorKind},
     net::{SocketAddr, UdpSocket as Socket},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     task::Poll,
@@ -19,7 +19,7 @@ use std::{
 };
 use tokio::{
     net::UdpSocket,
-    sync::{broadcast, mpsc, watch},
+    sync::{broadcast, mpsc, oneshot, watch},
     time,
 };
 use tun_rs::{InterruptEvent, SyncDevice};
@@ -27,11 +27,28 @@ use tun_rs::{InterruptEvent, SyncDevice};
 const BURST: usize = 32;
 const QUEUE: usize = 256;
 
+/// Fires the policy stream ACK once every worker has installed the snapshot.
+pub(super) struct Ack(Mutex<Option<oneshot::Sender<()>>>);
+
+impl Ack {
+    fn new(tx: oneshot::Sender<()>) -> Arc<Self> {
+        Arc::new(Self(Mutex::new(Some(tx))))
+    }
+}
+
+impl Drop for Ack {
+    fn drop(&mut self) {
+        if let Some(tx) = self.0.get_mut().ok().and_then(Option::take) {
+            let _ = tx.send(());
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Update {
-    pub started: time::Instant,
     pub snapshot: Arc<PolicySnapshot>,
     pub lanes: Arc<Lanes>,
+    ack: Option<Arc<Ack>>,
 }
 
 // Device IDs are bounded by the /16 tunnel pool. Preserve existing sessions,
@@ -75,34 +92,24 @@ impl Lanes {
 
 impl Update {
     pub fn new(
-        started: time::Instant,
-        snapshot: PolicySnapshot,
+        snapshot: Arc<PolicySnapshot>,
         previous: Option<&Lanes>,
         workers: usize,
+        ack: Option<oneshot::Sender<()>>,
     ) -> Self {
         let lanes = Arc::new(Lanes::assign(&snapshot, previous, workers));
         Self {
-            started,
-            snapshot: Arc::new(snapshot),
+            snapshot,
             lanes,
+            ack: ack.map(Ack::new),
         }
     }
 
-    pub fn install(
-        self,
-        engine: &mut GatewayEngine,
-        id: usize,
-        count: usize,
-    ) -> Option<time::Instant> {
-        let deadline = self.started + POLICY_MAX_AGE;
-        if deadline <= time::Instant::now() {
-            engine.sync_policy(PolicySnapshot::default());
-            return None;
-        }
+    pub fn install(self, engine: &mut GatewayEngine, id: usize, count: usize) {
         engine.sync_shard(self.snapshot, |device| {
             self.lanes.get(device).filter(|lane| lane % count == id)
         });
-        Some(deadline)
+        drop(self.ack);
     }
 }
 
@@ -314,31 +321,16 @@ impl Worker {
         );
         wg.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
         flush.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
-        let expiry = time::sleep(POLICY_MAX_AGE);
-        tokio::pin!(expiry);
-        let mut active = false;
         let mut flushed = self.engine.stats();
         let result = loop {
             tokio::select! {
                 biased;
-                _ = &mut expiry, if active => {
-                    self.engine.sync_policy(PolicySnapshot::default());
-                    active = false;
-                    eprintln!("policy expired on worker {}, peers removed", self.id);
-                }
                 update = updates.recv() => match update {
-                    Ok(update) => {
-                        let deadline = update.install(&mut self.engine, self.id, self.count);
-                        active = deadline.is_some();
-                        if let Some(end) = deadline {
-                            expiry.as_mut().reset(end);
-                        }
-                    }
+                    Ok(update) => update.install(&mut self.engine, self.id, self.count),
                     Err(broadcast::error::RecvError::Closed) => break Ok(()),
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Missed snapshots may contain a revocation or read failure.
                         self.engine.sync_policy(PolicySnapshot::default());
-                        active = false;
                     }
                 },
                 _ = flush.tick() => {
@@ -377,19 +369,20 @@ mod tests {
     use outpost_audit::policy::{DeviceRow, GatewayPolicy};
     use rand_core::OsRng;
 
-    fn snapshot(peers: &[(i64, &StaticSecret)]) -> PolicySnapshot {
-        PolicySnapshot::from_policy(GatewayPolicy {
+    fn snapshot(peers: &[(i64, &StaticSecret)]) -> Arc<PolicySnapshot> {
+        Arc::new(PolicySnapshot::from_policy(GatewayPolicy {
             device_rows: peers
                 .iter()
                 .map(|&(id, secret)| DeviceRow {
                     id,
                     user_id: 1,
+                    policy_revision: 0,
                     public_key: PublicKey::from(secret).as_bytes().to_vec(),
                 })
                 .collect(),
             target_rows: vec![],
             audit_window: None,
-        })
+        }))
     }
 
     #[test]
@@ -400,11 +393,16 @@ mod tests {
         let a = StaticSecret::random_from_rng(OsRng);
         let b = StaticSecret::random_from_rng(OsRng);
         let peers = [(1, &a), (65, &b)];
-        let update = Update::new(time::Instant::now(), snapshot(&peers), None, 2);
+        let (ack_tx, mut ack_rx) = oneshot::channel();
+        let update = Update::new(snapshot(&peers), None, 2, Some(ack_tx));
         let routes = super::super::device_routes(&update);
         let src = "192.0.2.1:51820".parse().unwrap();
-        for (id, engine) in workers.iter_mut().enumerate() {
-            update.clone().install(engine, id, 2).unwrap();
+        let installs = [update.clone(), update.clone()];
+        let prev_lanes = update.lanes.clone();
+        drop(update);
+        for (id, (engine, next)) in workers.iter_mut().zip(installs).enumerate() {
+            assert!(ack_rx.try_recv().is_err());
+            next.install(engine, id, 2);
             assert_eq!(engine.peer_count(), 1);
             let secret = peers[id].1;
             let mut client = Tunn::new(secret.clone(), ingress.public_key(), None, None, 1, None);
@@ -434,20 +432,12 @@ mod tests {
             assert!(engine.handle_udp(src, keepalive, 0).is_empty());
             assert_eq!(engine.stats().dropped_unknown_peer, 0);
         }
-        let changed = Update::new(
-            time::Instant::now(),
-            snapshot(&peers[1..]),
-            Some(&update.lanes),
-            2,
-        );
+        assert!(ack_rx.try_recv().is_ok());
+        let changed = Update::new(snapshot(&peers[1..]), Some(&prev_lanes), 2, None);
         assert_eq!(changed.lanes.get(65), Some(1));
         for (id, engine) in workers.iter_mut().enumerate() {
-            changed.clone().install(engine, id, 2).unwrap();
+            changed.clone().install(engine, id, 2);
             assert_eq!(engine.peer_count(), id);
-            let mut stale = update.clone();
-            stale.started -= POLICY_MAX_AGE;
-            assert!(stale.install(engine, id, 2).is_none());
-            assert_eq!(engine.peer_count(), 0);
         }
     }
 

@@ -8,8 +8,8 @@ pub const POLICY_VERSION: &str = "x-outpost-policy-version";
 pub const POLICY_STREAM: &str = "text/event-stream";
 pub const KEEPALIVE_SECONDS: u64 = 25;
 
-// Keep the pool outside the shared address space used by Tailscale.
-pub const TUNNEL_NETWORK: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(10, 126, 0, 0), 16);
+// Avoid campus VPN routes (10/8) and the shared address space used by Tailscale.
+pub const TUNNEL_NETWORK: Ipv4Net = Ipv4Net::new_assert(Ipv4Addr::new(172, 31, 240, 0), 20);
 pub const GATEWAY_TUNNEL_IP: Ipv4Addr = Ipv4Addr::from_bits(TUNNEL_NETWORK.addr().to_bits() + 1);
 pub const TUNNEL_PREFIX: u8 = TUNNEL_NETWORK.prefix_len();
 pub const TUNNEL_MTU: u16 = 1280;
@@ -73,21 +73,26 @@ pub struct DeviceConfig {
 }
 
 #[test]
-fn tunnel_network_avoids_shared_addresses_and_public_targets() {
-    let shared: Ipv4Net = "100.64.0.0/10".parse().unwrap();
-    assert!(!shared.contains(&TUNNEL_NETWORK) && !TUNNEL_NETWORK.contains(&shared));
+fn tunnel_network_avoids_campus_shared_addresses_and_public_targets() {
+    for cidr in ["10.0.0.0/8", "100.64.0.0/10"] {
+        let other: Ipv4Net = cidr.parse().unwrap();
+        assert!(!other.contains(&TUNNEL_NETWORK) && !TUNNEL_NETWORK.contains(&other));
+    }
     assert!(TUNNEL_NETWORK.addr().is_private());
     assert!(!crate::is_public(&crate::Range::new(TUNNEL_NETWORK.into())));
-    assert_eq!(GATEWAY_TUNNEL_IP, Ipv4Addr::new(10, 126, 0, 1));
+    assert_eq!(TUNNEL_PREFIX, 20);
+    assert_eq!(GATEWAY_TUNNEL_IP, Ipv4Addr::new(172, 31, 240, 1));
 }
 
 #[test]
 fn tunnel_ipv4_maps_devices_without_network_or_broadcast() {
     assert_eq!(tunnel_ipv4(0), None);
     assert_eq!(tunnel_ipv4(-1), None);
-    assert_eq!(tunnel_ipv4(1), Some(Ipv4Addr::new(10, 126, 0, 2)));
-    assert_eq!(tunnel_ipv4(65_533), Some(Ipv4Addr::new(10, 126, 255, 254)));
-    assert_eq!(tunnel_ipv4(65_534), None);
+    assert_eq!(tunnel_ipv4(1), Some(Ipv4Addr::new(172, 31, 240, 2)));
+    assert_eq!(tunnel_ipv4(255), Some(Ipv4Addr::new(172, 31, 241, 0)));
+    assert_eq!(tunnel_ipv4(4_093), Some(Ipv4Addr::new(172, 31, 255, 254)));
+    assert_eq!(tunnel_ipv4(4_094), None);
+    assert_eq!(tunnel_ipv4(4_095), None);
     assert_eq!(tunnel_ipv4(i64::from(u32::MAX)), None);
 }
 

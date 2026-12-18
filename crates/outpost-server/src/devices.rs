@@ -1,6 +1,7 @@
 //! Browser approval binds a pending device to an authenticated user.
 //! Device credentials cannot be used for browser or administrative actions.
 use crate::{
+    admission::{Admission, trust_real_ip},
     auth::{Auth, Viewer},
     console::{Api, Error, finish},
 };
@@ -27,6 +28,11 @@ use outpost_protocol::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{SqliteConnection, SqlitePool};
+use std::{
+    sync::{Arc, Mutex},
+    time::Instant,
+};
+
 mod streams;
 pub use streams::{Change, Changes};
 
@@ -39,11 +45,14 @@ pub fn console_routes() -> Router<SqlitePool> {
 
 pub fn client_routes(auth: Auth) -> Router<SqlitePool> {
     Router::new()
-        .route("/api/v1/client/register", post(register))
+        .route("/api/v1/client/register", post(register_request))
         .route("/api/v1/client/sync", post(sync))
         .route("/api/v1/client/watch", get(watch))
         .route("/api/v1/client/pause", post(pause))
         .route("/api/v1/client/logout", post(logout))
+        .layer(Extension(Arc::new(Mutex::new(Admission::new(
+            trust_real_ip(),
+        )))))
         .layer(Extension(auth))
         .layer(DefaultBodyLimit::max(2048))
         .layer(axum::middleware::from_fn(
@@ -75,6 +84,18 @@ fn bearer(headers: &HeaderMap) -> Api<Vec<u8>> {
         .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))
 }
 const INVALID: Error = Error(StatusCode::CONFLICT, "invalidPairing");
+
+// Check the assigned row ID inside the transaction so an unusable device is never bound.
+fn require_tunnel_address(id: i64) -> Api<()> {
+    if outpost_protocol::device::tunnel_ipv4(id).is_none() {
+        return Err(Error(
+            StatusCode::INSUFFICIENT_STORAGE,
+            "tunnelPoolExhausted",
+        ));
+    }
+    Ok(())
+}
+
 fn actor(viewer: &Viewer) -> Api<i64> {
     viewer
         .id
@@ -82,10 +103,24 @@ fn actor(viewer: &Viewer) -> Api<i64> {
         .ok_or(Error(StatusCode::FORBIDDEN, "forbidden"))
 }
 
+async fn register_request(
+    changes: Extension<Changes>,
+    pool: State<SqlitePool>,
+    auth: Extension<Auth>,
+    Extension(admission): Extension<Arc<Mutex<Admission>>>,
+    headers: HeaderMap,
+    registration: Json<Registration>,
+) -> Api<Json<Pairing>> {
+    register(changes, pool, Some(auth), registration, &admission, &headers).await
+}
+
 async fn register(
+    Extension(changes): Extension<Changes>,
     State(pool): State<SqlitePool>,
     auth: Option<Extension<Auth>>,
     Json(r): Json<Registration>,
+    admission: &Mutex<Admission>,
+    headers: &HeaderMap,
 ) -> Api<Json<Pairing>> {
     let key = STANDARD
         .decode(&r.public_key)
@@ -106,10 +141,10 @@ async fn register(
         else {
             return Err(Error(StatusCode::UNAUTHORIZED, "invalidGrant"));
         };
-        let user_id = auth
-            .consume_cli_grant(&grant, &verifier)
+        let reservation = auth
+            .reserve_cli_grant(grant, &verifier)
             .ok_or(Error(StatusCode::UNAUTHORIZED, "invalidGrant"))?;
-        let mut tx = pool.begin().await?;
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
         let open: bool =
             sqlx::query_scalar("SELECT enrollment_open FROM console_settings WHERE id=1")
                 .fetch_one(&mut *tx)
@@ -117,12 +152,16 @@ async fn register(
         if !open {
             return Err(Error(StatusCode::FORBIDDEN, "enrollmentClosed"));
         }
+        let user_id = reservation
+            .user_id()
+            .ok_or(Error(StatusCode::UNAUTHORIZED, "invalidGrant"))?;
         let token = CsrfToken::new_random_len(32).secret().clone();
         let id: i64 = sqlx::query_scalar(
             "INSERT INTO devices(user_id,name,platform,public_key,token_digest,registered_at)
              SELECT ?,?,?,?,?,unixepoch()
              WHERE EXISTS(SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)
                AND NOT EXISTS(SELECT 1 FROM devices WHERE public_key=?)
+               AND NOT EXISTS(SELECT 1 FROM device_pairings WHERE public_key=? AND expires_at>unixepoch())
              RETURNING id",
         )
         .bind(user_id)
@@ -132,14 +171,19 @@ async fn register(
         .bind(digest(&token))
         .bind(user_id)
         .bind(&key)
+        .bind(&key)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(INVALID)?;
-        sqlx::query("DELETE FROM device_pairings WHERE public_key=?")
-            .bind(&key)
-            .execute(&mut *tx)
-            .await?;
-        let _ = finish(tx, user_id, "device_added", id).await?;
+        require_tunnel_address(id)?;
+        // Finish the transaction, notification and grant together even if the HTTP client disconnects.
+        tokio::spawn(async move {
+            finish(tx, changes, Change::Device(id), user_id, "device_added", id).await?;
+            reservation.commit();
+            Ok::<_, Error>(())
+        })
+        .await
+        .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))??;
         return Ok(Json(Pairing {
             token,
             code: String::new(),
@@ -148,19 +192,25 @@ async fn register(
         }));
     }
 
-    let mut tx = pool.begin().await?;
-    sqlx::query("DELETE FROM device_pairings WHERE expires_at<=unixepoch()")
-        .execute(&mut *tx)
+    admission
+        .lock()
+        .map_err(|_| Error(StatusCode::SERVICE_UNAVAILABLE, "unavailable"))?
+        .admit(headers, Instant::now())
+        .map_err(|status| match status {
+            StatusCode::BAD_REQUEST => Error(status, "missingClientIp"),
+            _ => Error(status, "busy"),
+        })?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let open: bool = sqlx::query_scalar("SELECT enrollment_open FROM console_settings WHERE id=1")
+        .fetch_one(&mut *tx)
         .await?;
-    let (open, count): (bool, i64) = sqlx::query_as(
-        "SELECT enrollment_open,(SELECT count(*) FROM device_pairings) FROM console_settings WHERE id=1")
-        .fetch_one(&mut *tx).await?;
     if !open {
         return Err(Error(StatusCode::FORBIDDEN, "enrollmentClosed"));
     }
-    if count >= 512 {
-        return Err(Error(StatusCode::TOO_MANY_REQUESTS, "busy"));
-    }
+    // The unique public key protects a pending pairing until approval or expiry.
+    sqlx::query("DELETE FROM device_pairings WHERE expires_at<=unixepoch()")
+        .execute(&mut *tx)
+        .await?;
     let token = CsrfToken::new_random_len(32).secret().clone();
     let random = CsrfToken::new_random_len(32);
     let code = format!("{:X}", Sha256::digest(random.secret().as_bytes()))[..12].to_owned();
@@ -230,6 +280,7 @@ struct Confirmation {
     public_key: String,
 }
 async fn approve(
+    Extension(changes): Extension<Changes>,
     State(pool): State<SqlitePool>,
     Extension(v): Extension<Viewer>,
     Json(req): Json<Confirmation>,
@@ -252,11 +303,12 @@ async fn approve(
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(INVALID)?;
+    require_tunnel_address(id)?;
     sqlx::query("DELETE FROM device_pairings WHERE public_key=?")
         .bind(key)
         .execute(&mut *tx)
         .await?;
-    finish(tx, user, "device_added", id).await
+    finish(tx, changes, Change::Device(id), user, "device_added", id).await
 }
 async fn revoke(
     Extension(changes): Extension<Changes>,
@@ -267,15 +319,13 @@ async fn revoke(
     let user = actor(&v)?;
     let mut tx = pool.begin().await?;
     let result = sqlx::query(
-        "UPDATE devices SET revoked_at=max(registered_at,unixepoch()),online_until=NULL,token_digest=NULL
+        "UPDATE devices SET revoked_at=max(registered_at,unixepoch()),token_digest=NULL
         WHERE id=? AND (user_id=? OR ?) AND revoked_at IS NULL AND EXISTS(SELECT 1 FROM users WHERE id=? AND disabled_at IS NULL)")
         .bind(id).bind(user).bind(v.admin).bind(user).execute(&mut *tx).await?;
     if result.rows_affected() != 1 {
         return Err(Error(StatusCode::CONFLICT, "stale"));
     }
-    let status = finish(tx, user, "device_revoked", id).await?;
-    let _ = changes.send(Change::Device(id));
-    Ok(status)
+    finish(tx, changes, Change::Device(id), user, "device_revoked", id).await
 }
 
 async fn logout(
@@ -289,22 +339,34 @@ async fn logout(
         .bind(&token)
         .execute(&mut *tx)
         .await?;
-    let device: Option<(i64,i64)> = sqlx::query_as(
-        "UPDATE devices SET revoked_at=max(registered_at,unixepoch()),online_until=NULL,token_digest=NULL
-        WHERE token_digest=? RETURNING user_id,id").bind(token).fetch_optional(&mut *tx).await?;
+    let device: Option<(i64, i64)> = sqlx::query_as(
+        "UPDATE devices SET revoked_at=max(registered_at,unixepoch()),token_digest=NULL
+        WHERE token_digest=? RETURNING user_id,id",
+    )
+    .bind(token)
+    .fetch_optional(&mut *tx)
+    .await?;
     if let Some((user, id)) = device {
-        let status = finish(tx, user, "device_logout", id).await?;
-        let _ = changes.send(Change::Device(id));
-        return Ok(status);
+        return finish(tx, changes, Change::Device(id), user, "device_logout", id).await;
     }
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
-async fn pause(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<StatusCode> {
-    sqlx::query("UPDATE devices SET online_until=NULL,last_seen_at=unixepoch() WHERE token_digest=? AND online_until IS NOT NULL")
-        .bind(bearer(&headers)?)
-        .execute(&pool)
-        .await?;
+async fn pause(
+    State(pool): State<SqlitePool>,
+    Extension(changes): Extension<Changes>,
+    headers: HeaderMap,
+) -> Api<StatusCode> {
+    if let Some(id) = sqlx::query_scalar(
+        "UPDATE devices SET paused=1
+         WHERE token_digest=? RETURNING id",
+    )
+    .bind(bearer(&headers)?)
+    .fetch_optional(&pool)
+    .await?
+    {
+        changes.pause(id);
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -318,7 +380,7 @@ struct SyncRow {
     revision: i64,
     policy_revision: i64,
     server_time: i64,
-    online_until: Option<i64>,
+    paused: bool,
 }
 
 impl SyncRow {
@@ -329,30 +391,17 @@ impl SyncRow {
 
 async fn lookup(conn: &mut SqliteConnection, token: &[u8]) -> Api<Option<SyncRow>> {
     Ok(sqlx::query_as(
-        "SELECT d.id AS device_id,d.user_id,u.subject,u.policy_revision,s.gateway_revision AS revision,d.online_until,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
+        "SELECT d.id AS device_id,d.user_id,u.subject,u.policy_revision,s.gateway_revision AS revision,d.paused,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
         FROM devices d JOIN users u ON d.user_id=u.id JOIN auth_mode m ON m.issuer=u.issuer
         JOIN console_settings s ON s.id=1 WHERE d.token_digest=? AND d.revoked_at IS NULL AND u.disabled_at IS NULL")
         .bind(token).fetch_optional(conn).await?)
 }
 
-pub const ONLINE_SECONDS: i64 = (KEEPALIVE_SECONDS * 2 + 5) as i64;
-
-struct Subscription {
-    pool: SqlitePool,
-    token: Vec<u8>,
-    events: streams::ListenerGuard,
-}
-
-impl Subscription {
-    async fn renew(&self) -> Api<SyncRow> {
-        let mut conn = self.pool.acquire().await?;
-        let device = lookup(&mut conn, &self.token)
-            .await?
-            .filter(|row| row.online_until.is_some())
-            .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))?;
-        self.events.touch(device.server_time);
-        Ok(device)
-    }
+async fn policy(pool: &SqlitePool, token: &[u8]) -> Api<SyncRow> {
+    let mut conn = pool.acquire().await?;
+    lookup(&mut conn, token)
+        .await?
+        .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))
 }
 
 async fn watch(
@@ -361,31 +410,26 @@ async fn watch(
     headers: HeaderMap,
 ) -> Api<Response> {
     let token = bearer(&headers)?;
-    let slot = changes.reserve()?;
-    let device = {
-        let mut conn = pool.acquire().await?;
-        lookup(&mut conn, &token)
-            .await?
-            .ok_or(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"))?
-    };
-    let events = changes.subscribe(slot, device.device_id, device.user_id)?;
-    let sub = Subscription {
-        pool,
-        token,
-        events,
-    };
-    // Read again after registration to close the lookup/subscribe race.
-    let device = sub.renew().await?;
+    let device = policy(&pool, &token).await?;
+    if device.paused {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
+    let events = changes.subscribe(device.device_id, device.user_id)?;
+    // Re-read after subscribing so a concurrent change cannot be missed.
+    let device = policy(&pool, &token).await?;
+    if device.paused {
+        return Ok(StatusCode::NO_CONTENT.into_response());
+    }
     let initial = Event::default().data(device.version());
-    let updates = stream::unfold(Some((sub, device)), |state| async move {
-        let (mut sub, previous) = state?;
-        sub.events.next().await?;
-        let current = match sub.renew().await {
-            Ok(row) => row,
+    let updates = stream::unfold(Some((events, device, pool, token)), |state| async move {
+        let (mut events, previous, pool, token) = state?;
+        events.next().await?;
+        let current = match policy(&pool, &token).await {
+            Ok(row) if !row.paused => row,
             Err(Error(StatusCode::UNAUTHORIZED, _)) => {
                 return Some((Ok(Event::default().data("revoked")), None));
             }
-            Err(_) => return None,
+            _ => return None,
         };
         let event = if current.revision == previous.revision
             && current.policy_revision == previous.policy_revision
@@ -394,17 +438,13 @@ async fn watch(
         } else {
             Event::default().data(current.version())
         };
-        Some((Ok(event), Some((sub, current))))
+        Some((Ok(event), Some((events, current, pool, token))))
     });
     let events = stream::iter([Ok::<_, std::convert::Infallible>(initial)]).chain(updates);
     Ok(([("x-accel-buffering", "no")], Sse::new(events)).into_response())
 }
 
-async fn sync(
-    State(pool): State<SqlitePool>,
-    Extension(changes): Extension<Changes>,
-    headers: HeaderMap,
-) -> Api<Response> {
+async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Response> {
     let token = bearer(&headers)?;
     let mut tx = pool.begin().await?;
     let device = lookup(&mut tx, &token).await?;
@@ -421,25 +461,19 @@ async fn sync(
     };
     let scopes = scopes(&mut tx, d.user_id, d.server_time).await?;
     tx.commit().await?;
-    // Policy downloads on a live stream need no additional disk write.
-    if d.online_until.is_none()
-        || !changes
-            .seen(d.device_id)
-            .is_some_and(|seen| seen + ONLINE_SECONDS > d.server_time)
-    {
-        // Avoid upgrading a stale WAL read transaction. A concurrent revocation wins.
-        let result = sqlx::query(
-            "UPDATE devices SET last_seen_at=unixepoch(),online_until=unixepoch()+?
-        WHERE id=? AND token_digest=? AND revoked_at IS NULL",
-        )
-        .bind(ONLINE_SECONDS)
-        .bind(d.device_id)
-        .bind(token)
-        .execute(&pool)
-        .await?;
-        if result.rows_affected() != 1 {
-            return Err(Error(StatusCode::UNAUTHORIZED, "deviceUnauthorized"));
-        }
+    // Do not upgrade the WAL read transaction or overwrite a concurrent pause.
+    let result = sqlx::query(
+        "UPDATE devices SET last_sync_at=unixepoch(),paused=0
+         WHERE id=? AND token_digest=? AND revoked_at IS NULL AND paused=?",
+    )
+    .bind(d.device_id)
+    .bind(&token)
+    .bind(d.paused)
+    .execute(&pool)
+    .await?;
+    if result.rows_affected() == 0 {
+        policy(&pool, &token).await?;
+        return Err(Error(StatusCode::CONFLICT, "deviceStateChanged"));
     }
     Ok((
         [(POLICY_VERSION, d.version())],
@@ -602,6 +636,57 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn exhausted_pool_preserves_pairing_and_rolls_back_device() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = crate::db::open(&tmp.path().join("test.db")).await?;
+        sqlx::raw_sql(
+            "INSERT INTO users(issuer,subject) VALUES ('test','owner');
+             INSERT INTO devices(id,user_id,public_key,registered_at) VALUES(4093,1,randomblob(32),0);",
+        )
+        .execute(&db)
+        .await?;
+        let code = "123456789ABC";
+        let key = [42u8; 32];
+        sqlx::query(
+            "INSERT INTO device_pairings(code_digest,token_digest,public_key,name,platform,expires_at)
+             VALUES (?,randomblob(32),?,'test','linux',unixepoch()+300)",
+        )
+        .bind(digest(code))
+        .bind(key.as_slice())
+        .execute(&db)
+        .await?;
+        let result = approve(
+            Extension(Changes::new(4)),
+            State(db.clone()),
+            Extension(Viewer {
+                id: Some(1),
+                subject: "owner".into(),
+                admin: false,
+                local: false,
+            }),
+            Json(Confirmation {
+                code: code.into(),
+                public_key: STANDARD.encode(key),
+            }),
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(Error(
+                StatusCode::INSUFFICIENT_STORAGE,
+                "tunnelPoolExhausted"
+            ))
+        ));
+        let counts: (i64, i64) = sqlx::query_as(
+            "SELECT (SELECT count(*) FROM devices), (SELECT count(*) FROM device_pairings)",
+        )
+        .fetch_one(&db)
+        .await?;
+        assert_eq!(counts, (1, 1));
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn watch_filters_unrelated_changes_and_catches_up_after_disconnect() -> anyhow::Result<()>
     {
         let tmp = tempfile::tempdir()?;
@@ -624,14 +709,7 @@ mod tests {
         let changes = Changes::new(8);
         let mut headers = HeaderMap::new();
         headers.insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-        let synced = sync(
-            State(db.clone()),
-            Extension(changes.clone()),
-            headers.clone(),
-        )
-        .await
-        .ok()
-        .unwrap();
+        let synced = sync(State(db.clone()), headers.clone()).await.ok().unwrap();
         assert_eq!(synced.headers()[POLICY_VERSION], "1-0");
         let subscribe = || {
             watch(
@@ -650,32 +728,43 @@ mod tests {
         assert_eq!(stream.next().await.unwrap()?, "data: 1-0\n\n");
         assert_eq!(changes.send(Change::User(2)), 0);
         assert_eq!(changes.send(Change::Device(2)), 0);
+        let mut second = subscribe()
+            .await
+            .ok()
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert_eq!(second.next().await.unwrap()?, "data: 1-0\n\n");
+        // Both connections stay live during a network switch. Keepalives
+        // neither take the SQLite writer lock nor require a client request.
+        let writer = db.begin_with("BEGIN IMMEDIATE").await?;
+        assert_eq!(changes.send(Change::User(1)), 2);
+        for response in [&mut stream, &mut second] {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(1), response.next())
+                .await?
+                .unwrap()?;
+            assert_eq!(frame, ": keepalive\n\n");
+        }
+        writer.rollback().await?;
         assert!(matches!(
-            subscribe().await,
-            Err(Error(StatusCode::TOO_MANY_REQUESTS, _))
+            pause(
+                State(db.clone()),
+                Extension(changes.clone()),
+                headers.clone()
+            )
+            .await,
+            Ok(StatusCode::NO_CONTENT)
         ));
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), stream.next())
-                .await
-                .is_err()
+            tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+                .await?
+                .is_none()
         );
-        // A read-only heartbeat and a sync on this stream must not need the writer lock.
-        let writer = db.begin_with("BEGIN IMMEDIATE").await?;
-        assert_eq!(changes.send(Change::User(1)), 1);
-        tokio::time::timeout(std::time::Duration::from_secs(1), async {
-            assert!(stream.next().await.unwrap().unwrap().starts_with(b":"));
-            assert!(
-                sync(
-                    State(db.clone()),
-                    Extension(changes.clone()),
-                    headers.clone()
-                )
-                .await
-                .is_ok()
-            );
-        })
-        .await?;
-        writer.rollback().await?;
+        assert!(second.next().await.is_none());
+        assert_eq!(
+            subscribe().await.ok().unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
         drop(stream);
 
         // No in-memory notification survives a disconnect. Even a submit and
@@ -685,14 +774,7 @@ mod tests {
              VALUES(1,'test','v1',0,0,60);
              UPDATE applications SET invalidated_at=0 WHERE id=1;",
         ).execute(&db).await?;
-        let current = sync(
-            State(db.clone()),
-            Extension(changes.clone()),
-            headers.clone(),
-        )
-        .await
-        .ok()
-        .unwrap();
+        let current = sync(State(db.clone()), headers.clone()).await.ok().unwrap();
         assert_eq!(current.headers()[POLICY_VERSION], "1-2");
         let mut stream = subscribe()
             .await
@@ -728,9 +810,12 @@ mod tests {
             admin: false,
             local: false,
         };
+        let changes = Changes::new(4);
+        let mut events = changes.subscribe_gateway();
         for n in [1, 2] {
             let key = STANDARD.encode([n; 32]);
             let Json(pair) = register(
+                Extension(changes.clone()),
                 State(db.clone()),
                 None,
                 Json(Registration {
@@ -740,6 +825,8 @@ mod tests {
                     grant: None,
                     verifier: None,
                 }),
+                &Mutex::new(Admission::new(false)),
+                &HeaderMap::new(),
             )
             .await
             .map_err(|_| anyhow::anyhow!("registration failed"))?;
@@ -750,6 +837,7 @@ mod tests {
             }
             for attempt in 0..2 {
                 let approved = approve(
+                    Extension(changes.clone()),
                     State(db.clone()),
                     Extension(viewer.clone()),
                     Json(Confirmation {
@@ -761,6 +849,8 @@ mod tests {
                 assert_eq!(approved.is_ok(), n == 2 && attempt == 0);
             }
         }
+        assert!(matches!(events.try_recv(), Ok(Change::Device(1))));
+        assert!(events.try_recv().is_err());
         let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM devices")
             .fetch_one(&db)
             .await?;
@@ -829,6 +919,74 @@ mod tests {
             read(scopes(&mut conn, 1, 120).await)?,
             vec![scope("198.51.100.128/25", 140)]
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn pairing_admission_preserves_live_codes_and_rejects_duplicates() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let db = crate::db::open(&tmp.path().join("test.db")).await?;
+        let mut tx = db.begin().await?;
+        for i in 0..4096u32 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&(i + 1).to_be_bytes());
+            sqlx::query(
+                "INSERT INTO device_pairings(code_digest,token_digest,public_key,name,platform,expires_at)
+                 VALUES (?,?,?,?,?,unixepoch()+300)",
+            )
+            .bind(digest(&format!("code-{i}")))
+            .bind(digest(&format!("tok-{i}")))
+            .bind(key.as_slice())
+            .bind("flood")
+            .bind("linux")
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        let changes = Changes::new(4);
+        let legit_key = STANDARD.encode([0xee; 32]);
+        let Json(pair) = register(
+            Extension(changes.clone()),
+            State(db.clone()),
+            None,
+            Json(Registration {
+                public_key: legit_key,
+                name: "legit".into(),
+                platform: "macos".into(),
+                grant: None,
+                verifier: None,
+            }),
+            &Mutex::new(Admission::new(false)),
+            &HeaderMap::new(),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("legit registration should not be locked out"))?;
+        assert!(!pair.approved);
+        assert_eq!(pair.code.len(), 12);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM device_pairings")
+            .fetch_one(&db)
+            .await?;
+        assert_eq!(count, 4097);
+        let duplicate = register(
+            Extension(changes),
+            State(db.clone()),
+            None,
+            Json(Registration {
+                public_key: STANDARD.encode([0xee; 32]),
+                name: "retry".into(),
+                platform: "macos".into(),
+                grant: None,
+                verifier: None,
+            }),
+            &Mutex::new(Admission::new(false)),
+            &HeaderMap::new(),
+        )
+        .await;
+        assert!(matches!(duplicate, Err(Error(StatusCode::CONFLICT, _))));
+        let stored: (Vec<u8>, String) = sqlx::query_as(
+            "SELECT token_digest,name FROM device_pairings WHERE code_digest=? AND expires_at>unixepoch()"
+        ).bind(digest(&pair.code)).fetch_one(&db).await?;
+        assert_eq!(stored, (digest(&pair.token), "legit".into()));
         Ok(())
     }
 }

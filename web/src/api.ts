@@ -34,8 +34,9 @@ export type Device = {
   user_id: number;
   name: string;
   platform: string;
-  last_seen_at: number | null;
-  online: boolean;
+  last_sync_at: number | null;
+  last_proxy_at: number | null;
+  paused: boolean;
   registered_at: number;
   revoked_at: number | null;
 };
@@ -117,11 +118,15 @@ export function remaining(seconds: number) {
 /** Server error codes, as returned in the response body. */
 const errors: Record<string, string> = {
   invalidPairing: "配对码无效、已过期或已被使用。请核对客户端状态。",
+  tunnelPoolExhausted: "隧道地址池已满，请联系管理员。",
   invalidGateway:
     "请同时填写有效的出口地址和 32 字节 Base64 公钥，或将两项留空。",
   invalidSettings: "默认时长不能超过单次最长时长，且最长不超过 24 小时。",
   invalidHours: "有效时长超出当前允许的范围。",
   invalidReason: "请填写 1 至 500 字的用途。",
+  tooManyTargets: "每次最多报备 128 个目标，其中域名最多 16 个。解析后的目标也不能超过 128 个。",
+  targetQuotaExceeded: "该账号最近 24 小时的报备目标将超过 1024 个，请减少目标或稍后再试。",
+  submissionRateLimit: "每个账号每分钟最多提交 20 次报备，请稍后再试。",
   invalidCidr:
     "请填写公网 IPv4 地址、网段（/24 至 /32）或域名。网段须用起始地址，不支持 IPv6。",
   unresolvedHost: "域名未解析到 IPv4 地址，请检查域名和 A 记录。",

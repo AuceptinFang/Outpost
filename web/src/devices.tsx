@@ -173,8 +173,9 @@ export function Devices({ data }: { data: Snapshot }) {
               ...(data.viewer.admin
                 ? [{ label: "所属账号", className: "hide-sm" }]
                 : []),
-              { label: "同步状态" },
-              { label: "最近联系", className: "hide-sm" },
+              { label: "授权状态" },
+              { label: "最近同步", className: "hide-sm" },
+              { label: "最近代理活动", className: "hide-sm" },
               { label: "操作" },
             ]}
             empty={
@@ -206,18 +207,29 @@ export function Devices({ data }: { data: Snapshot }) {
                   </TableCell>
                 )}
                 <TableCell>
-                  <Badge variant={d.online ? "default" : "outline"}>
+                  <Badge
+                    variant={d.revoked_at || d.paused ? "outline" : "default"}
+                  >
                     {d.revoked_at !== null
                       ? "已撤销"
-                      : d.online
-                        ? "在线"
-                        : d.last_seen_at
-                          ? "离线"
-                          : "待同步"}
+                      : d.paused
+                        ? "已暂停"
+                        : "已授权"}
                   </Badge>
+                  <div className="text-muted-foreground mt-1 text-xs sm:hidden">
+                    <div>
+                      同步 {d.last_sync_at ? date(d.last_sync_at) : "—"}
+                    </div>
+                    <div>
+                      代理 {d.last_proxy_at ? date(d.last_proxy_at) : "—"}
+                    </div>
+                  </div>
                 </TableCell>
                 <TableCell className="hide-sm">
-                  {d.last_seen_at ? date(d.last_seen_at) : "—"}
+                  {d.last_sync_at ? date(d.last_sync_at) : "—"}
+                </TableCell>
+                <TableCell className="hide-sm">
+                  {d.last_proxy_at ? date(d.last_proxy_at) : "—"}
                 </TableCell>
                 <TableCell>
                   {d.revoked_at === null ? (
