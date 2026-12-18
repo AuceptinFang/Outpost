@@ -22,6 +22,8 @@ curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -H 'Content-Type: application/jso
 curl -sS -w '\n%{http_code}\n' -H "$H" -H "$T" -X POST "$BASE/api/v1/applications/<id>/revoke"
 ```
 
+控制台按 ID 从新到旧返回记录，每类默认 100 条。若 `next.applications` 非空，使用 `/api/v1/console?section=applications&before=<next.applications>` 继续加载，直到游标为空。`limit` 可设为 1 到 200。判断规则是否存在时需查完相关页面。
+
 最后一行是 HTTP 状态码。写操作成功返回 204，失败时响应体是错误码。时间都是 Unix 秒。
 
 - 快照：`now`、`agreement`（填进 `accepted_version`）、`settings.max_hours`、`applications[]`（`id`、`targets`、`hosts`、`reason` 即用途、`expires_at`、`invalidated_at`）。`invalidated_at` 非空为已撤销，`expires_at <= now` 为已过期，其余有效。
