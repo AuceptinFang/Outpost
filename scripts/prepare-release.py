@@ -1,5 +1,5 @@
-"""Assemble the five native client archives, the two Linux server archives,
-installers and a SHA-256 manifest."""
+"""Assemble the five native client archives, the three tray archives, the two
+Linux server archives, installers and a SHA-256 manifest."""
 from hashlib import sha256
 from pathlib import Path
 import re
@@ -32,6 +32,21 @@ def main(tag: str, source: Path, dest: Path) -> None:
                     ):
                         raise SystemExit(f"Invalid package: {path}")
             files.append(path)
+    # The tray is a separate archive: released clients update only the two
+    # programs above and reject any other member.
+    for name in ("outpost-tray-macos-x86_64", "outpost-tray-macos-arm64"):
+        path = source / name / (name + ".tar.gz")
+        with tarfile.open(path, "r:gz") as archive:
+            if archive.getnames() != ["outpost-tray"] or not all(
+                m.isfile() and m.size and m.mode & 0o111 for m in archive
+            ):
+                raise SystemExit(f"Invalid package: {path}")
+        files.append(path)
+    path = source / "outpost-tray-windows-x86_64" / "outpost-tray-windows-x86_64.zip"
+    with zipfile.ZipFile(path) as archive:
+        if archive.namelist() != ["outpost-tray.exe"] or archive.testzip():
+            raise SystemExit(f"Invalid package: {path}")
+    files.append(path)
     server = ["outpost-gateway", "outpost-gateway.service", "outpost-server", "outpost-server.service"]
     for arch in ("x86_64", "arm64"):
         name = f"outpost-server-linux-{arch}"

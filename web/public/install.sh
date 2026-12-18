@@ -7,6 +7,41 @@ fetch() {
   curl --proto '=https' --proto-redir '=https' -fsSL --retry 2 --connect-timeout 15 -o "$2" "$1"
 }
 
+# Print the latest release tag, as the CI release workflow created it.
+latest_tag() {
+  latest=$(curl --proto '=https' --proto-redir '=https' -fsSIL --retry 2 --connect-timeout 15 \
+    -o /dev/null -w '%{url_effective}' "$releases/latest") || return 1
+  tag=${latest#"$releases/tag/"}
+  case "$tag" in
+    v[0-9]*.[0-9]*.[0-9]*) case "$tag" in *[!v0-9.]*) return 1 ;; esac ;;
+    *) return 1 ;;
+  esac
+  printf '%s\n' "$tag"
+}
+
+# The macOS menu bar companion, from its own archive so older clients can still
+# update. Needs $base, $tmp/SHA256SUMS and $prefix. Failures never stop the install.
+install_tray() {
+  [ "$os" = macos ] || return 0
+  tray="outpost-tray-$os-$arch.tar.gz"
+  sum=$(awk -v f="$tray" '$2==f {print $1}' "$tmp/SHA256SUMS")
+  [ "${#sum}" = 64 ] || return 0
+  fetch "$base/$tray" "$tmp/tray.tar.gz" || return 1
+  digest=$(shasum -a 256 "$tmp/tray.tar.gz") || return 1
+  [ "${digest%% *}" = "$sum" ] || { printf '菜单栏程序 SHA-256 校验失败。\n' >&2; return 1; }
+  tar -xzf "$tmp/tray.tar.gz" -C "$tmp" outpost-tray || return 1
+  [ -f "$tmp/outpost-tray" ] && [ ! -L "$tmp/outpost-tray" ] && [ -x "$tmp/outpost-tray" ] || return 1
+  sudo /usr/bin/install -o root -m 755 "$tmp/outpost-tray" "$prefix/" || return 1
+  "$prefix/outpost-tray" --enable-login-item || return 1
+  agent="gui/$(id -u)/org.outpost.tray"
+  if launchctl print "$agent" >/dev/null 2>&1; then
+    launchctl kickstart -k "$agent" >/dev/null || return 1
+  else
+    launchctl bootstrap "gui/$(id -u)" "$HOME/Library/LaunchAgents/org.outpost.tray.plist" || return 1
+  fi
+  printf '菜单栏已显示 Outpost 图标，登录时自动启动。\n'
+}
+
 main() {
   releases=https://github.com/AuceptinFang/Outpost/releases
   server=${1:-}
@@ -35,6 +70,14 @@ main() {
       if "$prefix/outpost-client" --help | grep -q 'update'; then
         sudo "$prefix/outpost-client" update || printf '未能更新，继续使用当前版本。\n'
       fi
+      if [ "$os" = macos ] && version=$(latest_tag); then
+        base="$releases/download/$version"
+        tmp=$(mktemp -d)
+        trap 'rm -r -- "$tmp"' EXIT
+        trap 'exit 1' HUP INT TERM
+        { fetch "$base/SHA256SUMS" "$tmp/SHA256SUMS" && install_tray; } ||
+          printf '未能更新菜单栏程序。\n'
+      fi
       "$prefix/outpost-client" up --server "$server"
       return
     fi
@@ -50,14 +93,7 @@ main() {
     fi
   fi
 
-  # The latest published release, as the CI release workflow created it.
-  latest=$(curl --proto '=https' --proto-redir '=https' -fsSIL --retry 2 --connect-timeout 15 \
-    -o /dev/null -w '%{url_effective}' "$releases/latest") || fail '无法连接 GitHub，请检查网络后重试。'
-  version=${latest#"$releases/tag/"}
-  case "$version" in
-    v[0-9]*.[0-9]*.[0-9]*) case "$version" in *[!v0-9.]*) fail '最新发行版标签无效。' ;; esac ;;
-    *) fail 'GitHub 上还没有发行版。' ;;
-  esac
+  version=$(latest_tag) || fail '无法从 GitHub 获取最新发行版，请检查网络后重试。'
   base="$releases/download/$version"
   file="outpost-$os-$arch.tar.gz"
   tmp=$(mktemp -d)
@@ -90,6 +126,7 @@ main() {
   if [ ! -d /usr/local/bin ]; then sudo mkdir -p /usr/local/bin; fi
   if [ ! -L "$link" ]; then sudo ln -s "$prefix/outpost-client" "$link"; fi
   sudo "$prefix/outpost-client" install
+  install_tray || printf '未能安装菜单栏程序，可稍后重新运行安装命令。\n'
   printf '使用 outpost-client status 查看状态。\n'
   attempts=0
   until "$prefix/outpost-client" status --json >/dev/null 2>&1; do

@@ -14,6 +14,17 @@ curl -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/inst
 - 网页的「在线」反映配置同步。要核实隧道状态，请运行 `outpost-client status`。若提示「未启用」，先检查服务是否注册，并确认没有设置开发环境变量 `OUTPOST_CLIENT_DIR`。
 - Linux 可用 `systemctl status outpostd` 检查服务，macOS 用 `launchctl print system/org.outpost.outpostd`，Windows 用 `Get-Service outpostd`。校验失败时请停止安装，检查网络和版本。
 
+### 菜单栏和托盘
+
+macOS 和 Windows 的安装脚本还会安装 `outpost-tray`，并设为登录时启动。macOS 显示在菜单栏，Windows 显示在通知区域。图标为实心旗帜表示隧道已连接，变淡或变灰表示未连接。菜单只有四项：
+
+- 状态：已连接时附带隧道地址，出错时显示原因。
+- 连接、断开或登录，按当前状态显示其中一个。
+- 打开控制台。新设备等待确认时变为「在网页确认绑定…」。
+- 退出托盘。退出不会断开隧道。
+
+托盘只通过本机 IPC 操作系统服务。关闭登录启动：macOS 在「系统设置 › 通用 › 登录项」，Windows 在「设置 › 应用 › 启动」。Linux 请用 `outpost-client status`。`outpost-client update` 只替换 `outpost-client` 和 `outpostd`。要更新托盘，请重新运行安装命令。
+
 ### 更新和卸载
 
 安装脚本总是安装 GitHub 上的最新发行版，即 **Publish clients** 工作流发布的版本。升级客户端用 CLI：

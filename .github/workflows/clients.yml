@@ -49,16 +49,29 @@ jobs:
         run: |
           target/release/outpost-client --version
           tar -czf outpost-${{ matrix.platform }}.tar.gz -C target/release outpost-client outpostd
+          # The menu bar companion has its own archive: older clients' update
+          # accepts exactly the two programs above.
+          if [ "$RUNNER_OS" = macOS ]; then
+            target/release/outpost-tray --version
+            tar -czf outpost-tray-${{ matrix.platform }}.tar.gz -C target/release outpost-tray
+          fi
       - name: Package Windows client
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           ./target/release/outpost-client.exe --version
           Compress-Archive -Path target/release/outpost-client.exe,target/release/outpostd.exe -DestinationPath outpost-${{ matrix.platform }}.zip
+          Compress-Archive -Path target/release/outpost-tray.exe -DestinationPath outpost-tray-${{ matrix.platform }}.zip
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: outpost-${{ matrix.platform }}
           path: outpost-${{ matrix.platform }}.*
+          if-no-files-found: error
+      - if: runner.os != 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: outpost-tray-${{ matrix.platform }}
+          path: outpost-tray-${{ matrix.platform }}.*
           if-no-files-found: error
       # The console (with its web UI built in) and the exit run on one Linux
       # server and ship together with their systemd units.
