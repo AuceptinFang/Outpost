@@ -3,10 +3,7 @@ use crate::devices::Change;
 use anyhow::{Result, ensure};
 use outpost_audit::policy::{GatewayPolicy, MAX_POLICY_BYTES, Scope, Upstream};
 use sqlx::{Connection, SqliteConnection, sqlite::SqliteConnectOptions};
-use std::{
-    collections::{BTreeSet, HashSet},
-    time::Duration,
-};
+use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::UnixStream,
@@ -28,31 +25,8 @@ pub(super) async fn serve(
     let mut db = SqliteConnection::connect_with(&options).await?;
     let (read, mut write) = stream.split();
     let mut read = BufReader::new(read);
-    let Upstream::Resume { devices } = timeout(
-        Duration::from_secs(5),
-        read_message(&mut read, 4 * 1024 * 1024),
-    )
-    .await??
-    else {
-        anyhow::bail!("expected policy resume")
-    };
-    // Prioritize missed revocations over building a potentially large full image.
-    let mut changed = BTreeSet::new();
-    if !devices.is_empty() {
-        let current: HashSet<_> = GatewayPolicy::devices(&mut db, Scope::Full)
-            .await?
-            .into_iter()
-            .map(|d| (d.id, d.user_id, d.policy_revision))
-            .collect();
-        for device in devices {
-            if !current.contains(&device) {
-                changed.insert(device.1);
-            }
-        }
-    }
-    let mut initial = changed.into_iter().map(Scope::User).chain([Scope::Full]);
     let mut version = 0;
-    let mut scope = initial.next().unwrap();
+    let mut scope = Scope::Full;
     loop {
         version += 1;
         let policy = GatewayPolicy::load_scope(&mut db, scope).await?;
@@ -69,45 +43,33 @@ pub(super) async fn serve(
         }
         let received = timeout(ACK_TIMEOUT, read_ack(&mut read)).await??;
         ensure!(received == version, "unexpected policy ACK");
-        if let Some(next) = initial.next() {
-            scope = next;
-            continue;
-        }
-        scope = loop {
-            tokio::select! {
-                event = changes.recv() => break match event {
-                    Ok(Change::User(id)) => Scope::User(id),
-                    Ok(Change::Device(id)) => Scope::Device(id),
-                    Ok(Change::Settings) => Scope::Settings,
-                    Ok(Change::Shutdown) | Err(RecvError::Closed) => return Ok(()),
-                    Err(RecvError::Lagged(_)) => {
-                        changes = changes.resubscribe();
-                        Scope::Full
-                    }
-                },
-                data = read.fill_buf() => {
-                    if data?.is_empty() { return Ok(()); }
-                    anyhow::bail!("unexpected policy message");
+        scope = tokio::select! {
+            event = changes.recv() => match event {
+                Ok(Change::User(id)) => Scope::User(id),
+                Ok(Change::Device(id)) => Scope::Device(id),
+                Ok(Change::Settings) => Scope::Settings,
+                Ok(Change::Shutdown) | Err(RecvError::Closed) => return Ok(()),
+                Err(RecvError::Lagged(_)) => {
+                    changes = changes.resubscribe();
+                    Scope::Full
                 }
-                _ = sleep(HEARTBEAT) => break Scope::Heartbeat,
+            },
+            data = read.fill_buf() => {
+                if data?.is_empty() { return Ok(()); }
+                anyhow::bail!("unexpected policy message");
             }
+            _ = sleep(HEARTBEAT) => Scope::Heartbeat,
         };
     }
 }
 
 async fn read_ack(reader: &mut (impl AsyncReadExt + Unpin)) -> Result<u64> {
-    match read_message(reader, 256).await? {
-        Upstream::Ack { version } => Ok(version),
-        _ => anyhow::bail!("expected policy ACK"),
-    }
-}
-
-async fn read_message(reader: &mut (impl AsyncReadExt + Unpin), max: usize) -> Result<Upstream> {
     let len = reader.read_u32().await? as usize;
-    ensure!(len <= max, "large policy message");
+    ensure!(len <= 256, "large policy ACK");
     let mut data = vec![0; len];
     reader.read_exact(&mut data).await?;
-    Ok(serde_json::from_slice(&data)?)
+    let Upstream::Ack { version } = serde_json::from_slice(&data)?;
+    Ok(version)
 }
 
 #[cfg(test)]
@@ -132,31 +94,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reconnect_prioritizes_changed_account_then_always_sends_full() -> Result<()> {
+    async fn reconnect_starts_with_full_then_sends_changes_queued_before_ack() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let pool = crate::db::open(&dir.path().join("db")).await?;
         sqlx::raw_sql("INSERT INTO users(id,issuer,subject) VALUES(1,'lab','a'),(2,'lab','b');
           INSERT INTO devices(id,user_id,public_key,registered_at) VALUES(1,1,randomblob(32),1),(2,2,randomblob(32),1);
           INSERT INTO applications(id,user_id,reason,agreement_version,accepted_at,submitted_at,expires_at)
             VALUES(1,2,'lab','v1',unixepoch(),unixepoch(),unixepoch()+600);
-          UPDATE applications SET invalidated_at=unixepoch() WHERE id=1;").execute(&pool).await?;
+          INSERT INTO application_targets(application_id,network,last,prefix)
+            VALUES(1,zeroblob(16),zeroblob(16),128);").execute(&pool).await?;
         let (changes, rx) = broadcast::channel(2);
         let (server, mut socket) = UnixStream::pair()?;
         let options = pool.connect_options();
         let task = tokio::spawn(async move { serve(&options, server, rx).await });
         timeout(Duration::from_secs(3), async {
-            let hello = serde_json::to_vec(&Upstream::Resume {
-                devices: vec![(1, 1, 0), (2, 2, 1)],
-            })?;
-            socket.write_u32(hello.len() as u32).await?;
-            socket.write_all(&hello).await?;
-            let update = read(&mut socket, 1, Scope::User(2)).await?;
-            assert_eq!(update.device_rows[0].policy_revision, 2);
+            let full = read(&mut socket, 1, Scope::Full).await?;
+            assert!(!full.more);
+            assert_eq!(full.device_rows.len(), 2);
+            assert_eq!(full.target_rows.len(), 1);
+            assert!(full.target_rows[0].invalidated_at.is_none());
+
+            sqlx::query("UPDATE applications SET invalidated_at=unixepoch() WHERE id=1")
+                .execute(&pool)
+                .await?;
+            changes.send(Change::User(2))?;
             ack(&mut socket, 1).await?;
-            assert_eq!(
-                read(&mut socket, 2, Scope::Full).await?.device_rows.len(),
-                2
-            );
+            let update = read(&mut socket, 2, Scope::User(2)).await?;
+            assert_eq!(update.device_rows.len(), 1);
+            assert_eq!(update.device_rows[0].user_id, 2);
+            assert_eq!(update.target_rows.len(), 1);
+            assert!(update.target_rows[0].invalidated_at.is_some());
             ack(&mut socket, 2).await?;
             changes.send(Change::Shutdown)?;
             task.await?
@@ -174,9 +141,6 @@ mod tests {
         let (changes, rx) = broadcast::channel(2);
         let (server, mut socket) = UnixStream::pair()?;
         let options = pool.connect_options();
-        let hello = serde_json::to_vec(&Upstream::Resume { devices: vec![] })?;
-        socket.write_u32(hello.len() as u32).await?;
-        socket.write_all(&hello).await?;
         let task = tokio::spawn(async move { serve(&options, server, rx).await });
         timeout(Duration::from_secs(6), async {
             assert_eq!(

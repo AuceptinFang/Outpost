@@ -65,8 +65,8 @@ async fn read_frame(stream: &mut UnixStream) -> Result<Frame> {
     Ok(serde_json::from_slice(&buf)?)
 }
 
-async fn send_message(stream: &mut UnixStream, message: Upstream) -> Result<()> {
-    let bytes = serde_json::to_vec(&message)?;
+async fn send_ack(stream: &mut UnixStream, version: u64) -> Result<()> {
+    let bytes = serde_json::to_vec(&Upstream::Ack { version })?;
     stream.write_u32(bytes.len() as u32).await?;
     stream.write_all(&bytes).await?;
     Ok(())
@@ -76,18 +76,8 @@ async fn connected(
     path: &Path,
     tx: &mpsc::Sender<Update>,
     master: &mut PolicySnapshot,
-    known: &mut Vec<(i64, i64, i64)>,
 ) -> Result<()> {
     let mut stream = UnixStream::connect(path).await?;
-    send_message(
-        &mut stream,
-        Upstream::Resume {
-            devices: known.clone(),
-        },
-    )
-    .await?;
-    let mut full = false;
-    let resuming = !known.is_empty();
     let mut version = 0;
     loop {
         let mut part = 0;
@@ -105,8 +95,7 @@ async fn connected(
                 "policy version gap"
             );
             ensure!(
-                full || frame.scope == Scope::Full
-                    || (resuming && matches!(frame.scope, Scope::User(_))),
+                version > 0 || frame.scope == Scope::Full,
                 "expected initial policy"
             );
             policy.device_rows.extend(frame.device_rows);
@@ -118,37 +107,21 @@ async fn connected(
             part += 1;
         };
         if next != version {
-            match scope {
-                Scope::Full => {
-                    known.clear();
-                    full = true;
-                }
-                Scope::User(id) => known.retain(|d| d.1 != id),
-                Scope::Device(id) => known.retain(|d| d.0 != id),
-                _ => {}
-            }
-            known.extend(
-                policy
-                    .device_rows
-                    .iter()
-                    .map(|d| (d.id, d.user_id, d.policy_revision)),
-            );
             if scope != Scope::Heartbeat {
                 install(tx, master, scope, PolicySnapshot::from_policy(policy)).await?;
             }
             version = next;
         }
-        send_message(&mut stream, Upstream::Ack { version }).await?;
+        send_ack(&mut stream, version).await?;
     }
 }
 
 async fn run(mut source: PolicySource, tx: &mpsc::Sender<Update>) -> Result<()> {
     let mut master = PolicySnapshot::default();
-    let mut known = Vec::new();
     let mut last_log: Option<std::time::Instant> = None;
     match &mut source {
         PolicySource::Socket(path) => loop {
-            if let Err(err) = connected(path, tx, &mut master, &mut known).await
+            if let Err(err) = connected(path, tx, &mut master).await
                 && last_log.is_none_or(|t| t.elapsed() >= Duration::from_secs(30))
             {
                 eprintln!("policy stream disconnected, keeping current policy: {err}");
@@ -220,15 +193,10 @@ mod tests {
         Ok(())
     }
 
-    async fn message(stream: &mut UnixStream) -> Result<Upstream> {
+    async fn expect_ack(stream: &mut UnixStream, expected: u64) -> Result<()> {
         let mut buf = vec![0; stream.read_u32().await? as usize];
         stream.read_exact(&mut buf).await?;
-        Ok(serde_json::from_slice(&buf)?)
-    }
-    async fn expect_ack(stream: &mut UnixStream, expected: u64) -> Result<()> {
-        let Upstream::Ack { version } = message(stream).await? else {
-            panic!("expected ACK")
-        };
+        let Upstream::Ack { version } = serde_json::from_slice(&buf)?;
         assert_eq!(version, expected);
         Ok(())
     }
@@ -242,10 +210,6 @@ mod tests {
         let mut engine = GatewayEngine::new(StaticSecret::from([3; 32]));
         timeout(Duration::from_secs(5), async {
             let (mut stream, _) = listener.accept().await?;
-            assert!(matches!(
-                message(&mut stream).await?,
-                Upstream::Resume { devices } if devices.is_empty()
-            ));
             let mut frame = GatewayPolicy::default()
                 .frames(1, Scope::Full)
                 .next()
@@ -253,7 +217,6 @@ mod tests {
             frame.device_rows.push(DeviceRow {
                 id: 1,
                 user_id: 1,
-                policy_revision: 7,
                 public_key: vec![9; 32],
             });
             send(&mut stream, &frame).await?;
@@ -273,22 +236,22 @@ mod tests {
             frame.device_rows.clear();
             frame.version = 3;
             send(&mut stream, &frame).await?;
-            let (mut retry, _) = listener.accept().await?;
-            assert!(matches!(
-                message(&mut retry).await?,
-                Upstream::Resume { devices } if devices == vec![(1, 1, 7)]
-            ));
+            // A reconnect must never install a user update over stale state.
+            let (mut invalid, _) = listener.accept().await?;
             frame.version = 1;
+            frame.scope = Scope::User(1);
+            send(&mut invalid, &frame).await?;
+
+            let (mut retry, _) = listener.accept().await?;
+            frame.scope = Scope::Full;
             frame.more = true;
             send(&mut retry, &frame).await?;
             drop(retry);
             let (mut fresh, _) = listener.accept().await?;
-            assert!(matches!(
-                message(&mut fresh).await?,
-                Upstream::Resume { devices } if devices == vec![(1, 1, 7)]
-            ));
             assert!(updates.try_recv().is_err());
             assert_eq!(engine.peer_count(), 1);
+            send(&mut fresh, &frame).await?;
+            frame.part = 1;
             frame.more = false;
             send(&mut fresh, &frame).await?;
             updates.recv().await.unwrap().apply(&mut engine);

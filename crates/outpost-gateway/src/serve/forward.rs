@@ -376,7 +376,6 @@ mod tests {
                 .map(|&(id, secret)| DeviceRow {
                     id,
                     user_id: 1,
-                    policy_revision: 0,
                     public_key: PublicKey::from(secret).as_bytes().to_vec(),
                 })
                 .collect(),

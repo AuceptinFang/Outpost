@@ -243,17 +243,19 @@ with (
         with socket.socket(socket.AF_UNIX) as stream:
             stream.settimeout(3)
             stream.connect(str(ipc / "outpost.policy.sock"))
-            hello = b'{"type":"resume","devices":[]}'
-            stream.sendall(struct.pack(">I", len(hello)) + hello)
             with stream.makefile("rb") as frame:
                 size, = struct.unpack(">I", frame.read(4))
                 policy = json.loads(frame.read(size))
+            assert policy["scope"] == "full" and policy["version"] == 1
+            assert policy["part"] == 0 and not policy["more"]
             assert policy["device_rows"] == []
             assert policy["audit_window"] == 1200
             target, = policy["target_rows"]
             assert set(target) == {"application_id", "user_id", "network", "prefix",
                                    "expires_at", "invalidated_at"}
             assert target["invalidated_at"] is not None
+            ack = b'{"type":"ack","version":1}'
+            stream.sendall(struct.pack(">I", len(ack)) + ack)
         for name in ["outpost.audit.sock", "outpost.policy.sock"]:
             assert (ipc / name).stat().st_mode & 0o777 == 0o660
         with sqlite3.connect(db_path) as db:

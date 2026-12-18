@@ -12,7 +12,6 @@ pub struct DeviceRow {
     pub id: i64,
     pub user_id: i64,
     pub public_key: Vec<u8>,
-    pub policy_revision: i64,
 }
 
 #[derive(sqlx::FromRow, Serialize, Deserialize)]
@@ -48,18 +47,11 @@ pub struct Frame {
     pub audit_window: Option<NonZeroU32>,
 }
 
-/// Upstream messages are tagged so future audit traffic can share the stream.
+/// The gateway acknowledges a version only after installing all its parts.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Upstream {
-    /// Previously installed (device, owner, policy revision) tuples. A hint
-    /// for ordering catch-up only. A full replacement always follows.
-    Resume {
-        devices: Vec<(i64, i64, i64)>,
-    },
-    Ack {
-        version: u64,
-    },
+    Ack { version: u64 },
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -74,12 +66,12 @@ impl GatewayPolicy {
         Self::load_scope(db, Scope::Full).await
     }
 
-    pub async fn devices(
+    async fn devices(
         db: &mut SqliteConnection,
         scope: Scope,
     ) -> Result<Vec<DeviceRow>, sqlx::Error> {
         let mut query = sqlx::QueryBuilder::new(
-            "SELECT d.id, d.user_id, d.public_key, u.policy_revision FROM devices d
+            "SELECT d.id, d.user_id, d.public_key FROM devices d
                  JOIN users u ON u.id=d.user_id
                  WHERE u.disabled_at IS NULL AND d.revoked_at IS NULL
                    AND d.registered_at<=unixepoch() AND length(d.public_key)=32
