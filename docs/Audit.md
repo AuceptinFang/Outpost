@@ -62,14 +62,28 @@ window_start, window_seconds, user_id, dest_ip, action
 | 按事件、用户、目标 IP 和放行结果查原文 | 使用[四字段检索模板](sls-audit-keys.json)，保留完整日志，关闭全文索引和自动添加字段 |
 | 在 SLS 中去重并统计流量 | 在模板上添加区分大小写且不分词的 `event_id`（text），以及 `window_start`、`window_seconds`、`packets`、`bytes`（long）。把参与 SQL 分析的字段的 `doc_value` 设为 `true` |
 
-对尚未建索引的专用 Logstore，可在仓库根目录用[阿里云 CLI](https://help.aliyun.com/zh/sls/developer-reference/index-create-index)创建四字段索引。用有管理权限的账号操作，Outpost 服务账号仍只授予写入权限。
+### 配置专用 Logstore
+
+在仓库根目录运行 [SLS 配置脚本](../scripts/sls_audit.py)。没有云端账号时，可用 Python 3.10 及以上离线查看新建方案。示例保留 30 天，前 7 天热存储，之后 23 天低频存储。
 
 ```sh
-aliyun sls create-index --project="$PROJECT" --logstore="$LOGSTORE" \
-  --keys "$(cat docs/sls-audit-keys.json)"
+python3 scripts/sls_audit.py --offline --region cn-hangzhou \
+  --project example-project --logstore outpost-audit --create-days 30
 ```
 
-已有索引时，先检查告警、仪表盘和查询依赖，再[逐项精简](https://help.aliyun.com/zh/sls/how-do-i-reduce-index-traffic-fees)。报备和流量共用同一 Logstore，调整保留期会同时影响两者。需要长期留存时，保留总天数，按查阅频率把较早的数据转到[低频存储](https://help.aliyun.com/zh/sls/manage-a-logstore/)。用 [CloudLens for SLS 的计费资源监控](https://help.aliyun.com/zh/sls/view-data-reports-2) 对比该 Logstore 在相近业务量下的日写入量、索引流量和存储量。旧数据到期前，存储费降幅会滞后。
+脚本针对只检索原文的专用库。新库使用标准型、1 个初始 Shard 和[按使用功能计费](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-updatelogstoremeteringmode)。已有库保留总天数、分片数量和已有的分层策略。原先全部热存储且超过 7 天的库改为[前 7 天热存储，余下低频存储](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-updatelogstore)。
+
+**应用时会切换计费模式并用四字段模板替换已有索引**，关闭全文和扫描索引。先核对告警、仪表盘及 SQL 依赖。需要在 SLS 做去重统计的库请按上表单独配置。报备和流量共用一个库，两类日志都会受影响。
+
+在线使用已有 Project。管理环境通过环境变量提供 `ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET`，使用 STS 时另设 `ALIBABA_CLOUD_SECURITY_TOKEN`。管理身份需要读写目标库、索引和计费模式的权限。Outpost 运行身份仍只授予写入权限。设置实际的 `REGION`、`PROJECT` 和 `LOGSTORE` 后，用 uv 运行带有 SDK 依赖的脚本。
+
+```sh
+# 默认只读预览。新建时在两条命令后都加上 --create-days 30
+uv run --python 3.12 scripts/sls_audit.py --region "$REGION" --project "$PROJECT" --logstore "$LOGSTORE"
+uv run --python 3.12 scripts/sls_audit.py --region "$REGION" --project "$PROJECT" --logstore "$LOGSTORE" --apply
+```
+
+已有库的配置快照写入 `target/sls-before-*.json`，仅包含配置，不含日志。脚本依次调用管理接口，完成后读回核对。中途失败时已完成的操作仍生效，重新预览可查看剩余变更。用 [CloudLens for SLS 的计费资源监控](https://help.aliyun.com/zh/sls/view-data-reports-2) 对比相近业务量下的日写入量、索引流量和存储量。旧数据到期前，存储费降幅会滞后。
 
 ## 流量和权限
 
