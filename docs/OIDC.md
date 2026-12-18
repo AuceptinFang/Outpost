@@ -21,7 +21,7 @@ OUTPOST_OIDC_CLIENT_SECRET_FILE="$HOME/.config/outpost/oidc.secret" \
 | OUTPOST_OIDC_ORIGIN | 默认 `http://127.0.0.1:8700`，随 OUTPOST_PORT 调整。使用 Vite 时填浏览器访问的实际源，末尾不带斜杠 |
 | OUTPOST_OIDC_ADMIN_SUBJECTS | 逗号分隔的管理员 sub，默认为空。登录后点击顶栏账号查看身份标识，修改名单后重启服务 |
 
-服务仍只监听回环地址。采用 HTTPS 反向代理时，设置公开的 HTTPS 源，在 SSO 登记同源的 `/auth/callback`，保留 Host、将读取超时设为 30 秒以上（供客户端策略监听长轮询）并避免记录回调查询串。不要把本机管理员模式暴露到网络。未设置任何 OUTPOST_OIDC_ 变量时，未启用过 SSO 的数据库保留本机开发模式。首次成功加载 OIDC 配置后，数据库绑定 issuer 和 client ID，后续缺配置或身份源不一致会阻止启动。建议使用独立数据目录。
+服务仍只监听回环地址。采用 HTTPS 反向代理时，设置公开的 HTTPS 源，在 SSO 登记同源的 `/auth/callback`，保留 Host，避免记录回调查询串。请为 SSE 策略监听关闭响应缓冲，并将读取超时设为 30 秒以上。不要把本机管理员模式暴露到网络。未设置任何 OUTPOST_OIDC_ 变量时，未启用过 SSO 的数据库保留本机开发模式。首次成功加载 OIDC 配置后，数据库绑定 issuer 和 client ID，后续缺配置或身份源不一致会阻止启动。建议使用独立数据目录。
 
 反向代理最小参考（Caddy）：
 
@@ -34,6 +34,12 @@ outpost.example.org {
 Nginx 需显式保留 `Host` 并放宽读取超时，同时避免将回调查询串写入访问日志：
 
 ```nginx
+location = /api/v1/client/watch {
+    proxy_pass http://127.0.0.1:8700;
+    proxy_set_header Host $host;
+    proxy_buffering off;
+    proxy_read_timeout 60s;
+}
 location / {
     proxy_pass http://127.0.0.1:8700;
     proxy_set_header Host $host;
