@@ -19,6 +19,30 @@ use std::{
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
 const MAX_PACKET: usize = 2048;
 
+/// Linux selects a receive queue using six bits of our WireGuard peer index.
+/// The low byte of the wire index belongs to BoringTun's rotating session.
+pub const LANES: usize = 64;
+
+#[derive(Clone, Copy)]
+pub enum Route {
+    Initiator([u8; 32]),
+    Receiver(u32),
+}
+
+/// Owned only when a packet must cross threads. The worker still authenticates
+/// the ciphertext with its own current peer before touching the endpoint.
+pub struct RoutedPacket {
+    src: SocketAddr,
+    bytes: Vec<u8>,
+    route: Route,
+}
+
+impl RoutedPacket {
+    pub fn route(&self) -> Route {
+        self.route
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum RouterAction {
     SendUdp(SocketAddr, Vec<u8>),
@@ -49,7 +73,7 @@ pub struct GatewayEngine {
     by_pubkey: HashMap<[u8; 32], u32>,
     by_tunnel_ip: HashMap<Ipv4Addr, u32>,
     next_index: u32,
-    policy: PolicySnapshot,
+    policy: Arc<PolicySnapshot>,
     stats: GatewayStats,
     pub audit: Counters,
 }
@@ -70,7 +94,7 @@ impl GatewayEngine {
             by_pubkey: HashMap::new(),
             by_tunnel_ip: HashMap::new(),
             next_index: 1,
-            policy: PolicySnapshot::default(),
+            policy: Arc::default(),
             stats: GatewayStats::default(),
             audit: Counters::default(),
         }
@@ -91,12 +115,23 @@ impl GatewayEngine {
     /// Reconcile live WireGuard peers and policy rules against a fresh snapshot.
     /// Revoked or changed devices are immediately evicted.
     pub fn sync_policy(&mut self, snapshot: PolicySnapshot) {
+        self.sync_shard(Arc::new(snapshot), |_| Some(0));
+    }
+
+    /// Every device has one session owner for the lifetime of the worker group.
+    pub fn sync_shard(
+        &mut self,
+        snapshot: Arc<PolicySnapshot>,
+        lane_for: impl Fn(i64) -> Option<usize>,
+    ) {
         let stale: Vec<u32> = self
             .peers
             .iter()
             .filter_map(|(&idx, peer)| {
                 let current = snapshot.get_device(peer.device.device_id);
-                (current != Some(&peer.device)).then_some(idx)
+                (lane_for(peer.device.device_id) != Some(idx as usize % LANES)
+                    || current != Some(&peer.device))
+                .then_some(idx)
             })
             .collect();
         for idx in stale {
@@ -107,6 +142,9 @@ impl GatewayEngine {
         }
 
         for device in snapshot.devices() {
+            let Some(lane) = lane_for(device.device_id) else {
+                continue;
+            };
             if self.by_pubkey.contains_key(&device.public_key) {
                 continue;
             }
@@ -114,7 +152,7 @@ impl GatewayEngine {
             if !self.secret.diffie_hellman(&peer_pub).was_contributory() {
                 continue;
             }
-            let idx = self.alloc_index();
+            let idx = self.alloc_index(lane as u32);
             let tunn = Tunn::new(
                 self.secret.clone(),
                 peer_pub,
@@ -138,10 +176,11 @@ impl GatewayEngine {
         self.policy = snapshot;
     }
 
-    fn alloc_index(&mut self) -> u32 {
+    fn alloc_index(&mut self, lane: u32) -> u32 {
+        assert!((lane as usize) < LANES);
         loop {
-            let idx = self.next_index;
-            self.next_index = (self.next_index + 1) & 0x00ff_ffff;
+            let idx = (self.next_index * LANES as u32) | lane;
+            self.next_index = (self.next_index + 1) & (0x00ff_ffff / LANES as u32);
             if self.next_index == 0 {
                 self.next_index = 1;
             }
@@ -151,39 +190,76 @@ impl GatewayEngine {
         }
     }
 
-    /// Process one incoming WireGuard UDP datagram from `src`.
-    pub fn handle_udp(&mut self, src: SocketAddr, datagram: &[u8], now: i64) -> Vec<RouterAction> {
-        let mut actions = Vec::new();
-        // Check MACs and load before anonymous DH or any peer access.
-        let mut out = [0u8; MAX_PACKET];
-        let parsed = match self
+    // One ingress engine verifies all handshake messages before dispatch, so
+    // adding workers never multiplies the anonymous DH budget.
+    fn route(&self, src: SocketAddr, datagram: &[u8]) -> Result<Route, Option<RouterAction>> {
+        let mut out = [0; MAX_PACKET];
+        match self
             .rate_limiter
             .verify_packet(Some(src.ip()), datagram, &mut out)
         {
-            Ok(packet) => packet,
+            Ok(Packet::HandshakeInit(init)) => {
+                let half =
+                    parse_handshake_anon(&self.secret, &self.public, &init).map_err(|_| None)?;
+                Ok(Route::Initiator(half.peer_static_public))
+            }
+            Ok(Packet::HandshakeResponse(p)) => Ok(Route::Receiver(p.receiver_idx >> 8)),
+            Ok(Packet::PacketCookieReply(p)) => Ok(Route::Receiver(p.receiver_idx >> 8)),
+            Ok(Packet::PacketData(p)) => Ok(Route::Receiver(p.receiver_idx >> 8)),
             Err(TunnResult::WriteToNetwork(cookie)) => {
-                return vec![RouterAction::SendUdp(src, cookie.to_vec())];
+                Err(Some(RouterAction::SendUdp(src, cookie.to_vec())))
             }
-            Err(_) => return actions,
-        };
-        let peer_idx = match &parsed {
-            Packet::HandshakeInit(init) => {
-                let Ok(half) = parse_handshake_anon(&self.secret, &self.public, init) else {
-                    return actions;
-                };
-                match self.by_pubkey.get(&half.peer_static_public) {
-                    Some(&idx) => idx,
-                    None => {
-                        self.stats.dropped_unknown_peer += 1;
-                        return actions;
-                    }
-                }
-            }
-            Packet::HandshakeResponse(p) => p.receiver_idx >> 8,
-            Packet::PacketCookieReply(p) => p.receiver_idx >> 8,
-            Packet::PacketData(p) => p.receiver_idx >> 8,
-        };
+            Err(_) => Err(None),
+        }
+    }
 
+    pub fn dispatch(
+        &self,
+        src: SocketAddr,
+        datagram: &[u8],
+    ) -> Result<RoutedPacket, Option<RouterAction>> {
+        let route = self.route(src, datagram)?;
+        Ok(RoutedPacket {
+            src,
+            route,
+            bytes: datagram.to_vec(),
+        })
+    }
+
+    pub fn handle_routed(&mut self, packet: RoutedPacket, now: i64) -> Vec<RouterAction> {
+        self.receive(packet.src, &packet.bytes, packet.route, now)
+    }
+
+    /// Process one incoming WireGuard UDP datagram from `src`.
+    pub fn handle_udp(&mut self, src: SocketAddr, datagram: &[u8], now: i64) -> Vec<RouterAction> {
+        match self.route(src, datagram) {
+            Ok(route) => self.receive(src, datagram, route, now),
+            Err(reply) => reply.into_iter().collect(),
+        }
+    }
+
+    fn receive(
+        &mut self,
+        src: SocketAddr,
+        datagram: &[u8],
+        route: Route,
+        now: i64,
+    ) -> Vec<RouterAction> {
+        let mut actions = Vec::new();
+        let mut out = [0; MAX_PACKET];
+        let peer_idx = match route {
+            Route::Initiator(key) => match self.by_pubkey.get(&key) {
+                Some(&idx) => idx,
+                None => {
+                    self.stats.dropped_unknown_peer += 1;
+                    return actions;
+                }
+            },
+            Route::Receiver(idx) => idx,
+        };
+        let Ok(parsed) = Tunn::parse_incoming_packet(datagram) else {
+            return actions;
+        };
         let Some(peer) = self.peers.get_mut(&peer_idx) else {
             self.stats.dropped_unknown_peer += 1;
             return actions;
