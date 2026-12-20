@@ -15,11 +15,12 @@ use tokio::{
     net::TcpListener,
 };
 
-pub const HELP: &str = "outpost-client up [--server <服务地址>] [--name <设备名>] [--no-browser]
-outpost-client status | sync | down | logout | stop
-以上命令均支持 --json。系统服务由操作系统启动，stop 只用于用户进程。
-outpost-client install | uninstall | update [--check]
-outpost-client check <CIDR,...> | --version";
+pub const HELP: &str = "outpost-client up [--server <控制台地址>]   连接，首次需要地址
+outpost-client down                        断开
+outpost-client status                      查看状态
+outpost-client update                      升级
+outpost-client logout                      退出登录
+outpost-client uninstall                   卸载";
 
 fn has_desktop_browser() -> bool {
     if env::var_os("SSH_CONNECTION").is_some() || env::var_os("SSH_TTY").is_some() {
