@@ -20,7 +20,7 @@ $Server = 'https://outpost.example.org'
 & ([scriptblock]::Create((curl.exe -fsSL https://github.com/AuceptinFang/Outpost/releases/latest/download/install.ps1 | Out-String))) -Server $Server
 ```
 
-装完会自动打开浏览器完成 SSO 登录；SSH 远程终端按提示打开链接点一次确认即可。
+装完会自动打开浏览器完成 SSO 登录；SSH 远程终端按提示打开链接点一次确认即可。macOS / Windows 还会装上托盘（菜单栏或通知区域的旗子图标），可以连接、断开、打开控制台；「退出 Outpost」会先断开隧道。
 
 ## 日常使用
 
@@ -32,6 +32,7 @@ $Server = 'https://outpost.example.org'
 | `outpost-client down` / `up` | 暂停 / 恢复本机 |
 | `outpost-client logout` | 解绑本机（交还共用电脑前执行） |
 | `sudo outpost-client update` | 升级客户端（Windows 管理员终端去掉 `sudo`；加 `--check` 仅检查） |
+| `sudo outpost-client uninstall` | 卸载（保留设备身份，重装无需重新配对） |
 
 ## 服务端部署（Linux）
 
