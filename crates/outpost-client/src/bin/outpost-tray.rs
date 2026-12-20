@@ -245,12 +245,13 @@ mod tray {
             ])?;
             let builder = TrayIconBuilder::new()
                 .with_menu(Box::new(menu))
-                .with_menu_on_left_click(true)
-                .with_tooltip("Outpost");
+                .with_menu_on_left_click(true);
             #[cfg(target_os = "macos")]
             let builder = builder.with_icon_templated(icon(false)?);
             #[cfg(target_os = "windows")]
-            let builder = builder.with_icon(icon(false)?);
+            let builder = builder
+                .with_icon(icon(false)?)
+                .with_tooltip("Outpost 未连接");
             Ok(Self {
                 tray: builder.build()?,
                 connected: Some(false),
@@ -369,6 +370,10 @@ mod tray {
                 #[cfg(target_os = "windows")]
                 let _ = self.tray.set_icon(Some(icon));
             }
+            // macOS menu bar items carry no tooltip: the status sits on
+            // the menu's first line, and an AppKit tooltip on a status item
+            // can stay stuck on screen.
+            #[cfg(target_os = "windows")]
             let _ = self.tray.set_tooltip(Some(if connected {
                 "Outpost 已连接"
             } else {
