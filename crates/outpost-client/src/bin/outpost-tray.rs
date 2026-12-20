@@ -37,13 +37,21 @@ mod tray {
     enum Action {
         Run(Command),
         Refresh,
+        /// Quit the tray, disconnecting first when the tunnel is in use.
+        Quit {
+            disconnect: bool,
+        },
     }
 
     enum UserEvent {
         Status(Box<Result<Status, String>>),
         Failed(String),
         Menu(MenuEvent),
+        Exit,
     }
+
+    /// Never hang on quit: leave even if the service does not answer.
+    const QUIT_GRACE: Duration = Duration::from_secs(8);
 
     pub fn run() -> Result<()> {
         // Installers call these; the menu's checkbox uses the same login item.
@@ -78,8 +86,13 @@ mod tray {
         std::thread::spawn(move || worker(queue, proxy));
 
         let mut ui: Option<Ui> = None;
+        let mut quit_by: Option<std::time::Instant> = None;
         event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
+            *control_flow = match quit_by {
+                Some(deadline) if std::time::Instant::now() >= deadline => ControlFlow::Exit,
+                Some(deadline) => ControlFlow::WaitUntil(deadline),
+                None => ControlFlow::Wait,
+            };
             match event {
                 Event::NewEvents(StartCause::Init) => match Ui::new() {
                     Ok(built) => {
@@ -108,10 +121,20 @@ mod tray {
                             ui.busy();
                             let _ = actions.send(Action::Run(command));
                         }
-                        Some(Handled::Quit) => *control_flow = ControlFlow::Exit,
-                        None => (),
+                        Some(Handled::Quit) if quit_by.is_none() => {
+                            let disconnect = ui.quitting();
+                            if actions.send(Action::Quit { disconnect }).is_err() {
+                                *control_flow = ControlFlow::Exit;
+                            } else {
+                                let deadline = std::time::Instant::now() + QUIT_GRACE;
+                                quit_by = Some(deadline);
+                                *control_flow = ControlFlow::WaitUntil(deadline);
+                            }
+                        }
+                        _ => (),
                     }
                 }
+                Event::UserEvent(UserEvent::Exit) => *control_flow = ControlFlow::Exit,
                 _ => (),
             }
         })
@@ -126,9 +149,35 @@ mod tray {
             return;
         };
         runtime.block_on(async move {
+            // Quitting from the menu disconnected the tunnel: starting the tray
+            // again, at login or by hand, connects it again.
+            if take_paused_mark()
+                && request(Command::Status)
+                    .await
+                    .is_ok_and(|status| status.state == "paused")
+            {
+                let _ = request(Command::Up {
+                    server: None,
+                    name: None,
+                    grant: None,
+                    verifier: None,
+                })
+                .await;
+            }
             loop {
                 match tokio::time::timeout(POLL, queue.recv()).await {
                     Ok(None) => return,
+                    Ok(Some(Action::Quit { disconnect })) => {
+                        if disconnect
+                            && tokio::time::timeout(Duration::from_secs(5), request(Command::Down))
+                                .await
+                                .is_ok_and(|result| result.is_ok())
+                        {
+                            let _ = set_paused_mark();
+                        }
+                        let _ = proxy.send_event(UserEvent::Exit);
+                        return;
+                    }
                     Ok(Some(Action::Run(command))) => {
                         if let Err(err) = request(command).await {
                             let _ = proxy.send_event(UserEvent::Failed(format!("{err:#}")));
@@ -186,7 +235,7 @@ mod tray {
             let status = MenuItem::new("Outpost：正在读取状态…", false, None);
             let action = MenuItem::new("连接", false, None);
             let console = MenuItem::new("打开控制台…", false, None);
-            let quit = MenuItem::new("退出", true, None);
+            let quit = MenuItem::new("退出 Outpost", true, None);
             menu.append_items(&[
                 &status,
                 &action,
@@ -212,6 +261,20 @@ mod tray {
                 next: None,
                 link: None,
             })
+        }
+
+        /// Returns whether quitting should disconnect the tunnel first.
+        fn quitting(&mut self) -> bool {
+            let disconnect = matches!(self.next, Some(Next::Down));
+            self.action.set_enabled(false);
+            self.console.set_enabled(false);
+            self.quit.set_enabled(false);
+            self.notice(if disconnect {
+                "正在断开…"
+            } else {
+                "正在退出…"
+            });
+            disconnect
         }
 
         fn busy(&mut self) {
@@ -497,14 +560,29 @@ mod tray {
         Ok(())
     }
 
-    /// One icon per user session. A second launch exits quietly.
-    fn single_instance() -> Result<Option<fs::File>> {
+    fn data_dir() -> Result<std::path::PathBuf> {
         let dir = directories::ProjectDirs::from("", "Outpost", "OutpostTray")
             .context("找不到用户目录")?
             .data_local_dir()
             .to_owned();
         fs::create_dir_all(&dir)?;
-        let path = dir.join("tray.lock");
+        Ok(dir)
+    }
+
+    /// Set when quitting from the menu disconnected the tunnel, so that only
+    /// that pause, not one the user chose with Disconnect, is undone later.
+    fn set_paused_mark() -> Result<()> {
+        fs::write(data_dir()?.join("paused-by-tray"), b"")?;
+        Ok(())
+    }
+
+    fn take_paused_mark() -> bool {
+        data_dir().is_ok_and(|dir| fs::remove_file(dir.join("paused-by-tray")).is_ok())
+    }
+
+    /// One icon per user session. A second launch exits quietly.
+    fn single_instance() -> Result<Option<fs::File>> {
+        let path = data_dir()?.join("tray.lock");
         #[cfg(unix)]
         {
             use rustix::fs::{FlockOperation, flock};
