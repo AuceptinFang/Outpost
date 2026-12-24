@@ -398,11 +398,17 @@ function Console({
                 variant="ghost"
                 size="sm"
                 aria-label="查看当前账号"
-                title={viewer.subject}
+                title={
+                  viewer.username
+                    ? `${viewer.username} (${viewer.subject})`
+                    : viewer.subject
+                }
                 className="max-w-20 sm:max-w-64"
                 onClick={() => setShowIdentity(true)}
               >
-                <bdi className="block min-w-0 truncate">{viewer.subject}</bdi>
+                <bdi className="block min-w-0 truncate">
+                  {viewer.username || viewer.subject}
+                </bdi>
               </Button>
               <Button
                 variant="outline"
@@ -463,14 +469,16 @@ function Console({
 
 function Identity({ data, close }: { data: Snapshot; close: () => void }) {
   const { viewer } = data;
+  const rows: [string, ReactNode][] = [
+    ...(viewer.username
+      ? ([["用户名", <bdi>{viewer.username}</bdi>]] as [string, ReactNode][])
+      : []),
+    ["角色", viewer.admin ? "管理员" : "普通用户"],
+    ["账号标识", <bdi className="font-mono">{viewer.subject}</bdi>],
+  ];
   return (
     <Modal title="当前账号" close={close}>
-      <Facts
-        rows={[
-          ["角色", viewer.admin ? "管理员" : "普通用户"],
-          ["账号标识", <bdi className="font-mono">{viewer.subject}</bdi>],
-        ]}
-      />
+      <Facts rows={rows} />
       <DialogFooter>
         <Button variant="outline" onClick={close}>
           关闭

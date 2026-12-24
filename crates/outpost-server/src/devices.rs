@@ -385,6 +385,7 @@ struct SyncRow {
     device_id: i64,
     user_id: i64,
     subject: String,
+    username: Option<String>,
     revision: i64,
     policy_revision: i64,
     server_time: i64,
@@ -399,7 +400,7 @@ impl SyncRow {
 
 async fn lookup(conn: &mut SqliteConnection, token: &[u8]) -> Api<Option<SyncRow>> {
     Ok(sqlx::query_as(
-        "SELECT d.id AS device_id,d.user_id,u.subject,u.policy_revision,s.gateway_revision AS revision,d.paused,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
+        "SELECT d.id AS device_id,d.user_id,u.subject,u.username,u.policy_revision,s.gateway_revision AS revision,d.paused,s.gateway_endpoint,s.gateway_public_key,unixepoch() AS server_time
         FROM devices d JOIN users u ON d.user_id=u.id JOIN auth_mode m ON m.issuer=u.issuer
         JOIN console_settings s ON s.id=1 WHERE d.token_digest=? AND d.revoked_at IS NULL AND u.disabled_at IS NULL")
         .bind(token).fetch_optional(conn).await?)
@@ -493,6 +494,7 @@ async fn sync(State(pool): State<SqlitePool>, headers: HeaderMap) -> Api<Respons
             device_id: d.device_id,
             tunnel_ip: outpost_protocol::device::tunnel_ipv4(d.device_id).map(|ip| ip.to_string()),
             subject: d.subject,
+            username: d.username,
             revision: d.revision,
             server_time: d.server_time,
             scopes,
@@ -669,6 +671,7 @@ mod tests {
             Extension(Viewer {
                 id: Some(1),
                 subject: "owner".into(),
+                username: None,
                 admin: false,
                 local: false,
             }),
@@ -815,6 +818,7 @@ mod tests {
         let viewer = Viewer {
             id: Some(1),
             subject: "owner".into(),
+            username: None,
             admin: false,
             local: false,
         };

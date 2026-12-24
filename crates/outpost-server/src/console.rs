@@ -91,6 +91,7 @@ struct Host {
 struct User {
     id: i64,
     subject: String,
+    username: Option<String>,
     local: bool,
     disabled_at: Option<i64>,
 }
@@ -278,14 +279,22 @@ async fn snapshot(
         next.events = cursor(&mut events, limit, |e| e.id);
     }
     let mut users: Vec<User> = if let Some(user) = scope {
-        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE id=?")
-            .bind(LOCAL_ISSUER)
-            .bind(user)
-            .fetch_all(&mut *tx)
-            .await?
+        sqlx::query_as(
+            "SELECT id,subject,username,issuer=? AS local,disabled_at FROM users WHERE id=?",
+        )
+        .bind(LOCAL_ISSUER)
+        .bind(user)
+        .fetch_all(&mut *tx)
+        .await?
     } else if matches!(page.section, Section::All | Section::Users) {
-        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE id<? ORDER BY id DESC LIMIT ?")
-            .bind(LOCAL_ISSUER).bind(before).bind(fetch).fetch_all(&mut *tx).await?
+        sqlx::query_as(
+            "SELECT id,subject,username,issuer=? AS local,disabled_at FROM users WHERE id<? ORDER BY id DESC LIMIT ?",
+        )
+        .bind(LOCAL_ISSUER)
+        .bind(before)
+        .bind(fetch)
+        .fetch_all(&mut *tx)
+        .await?
     } else {
         // Hydrate only the accounts referenced by this page, including disabled accounts.
         let mut ids = BTreeSet::new();
@@ -297,8 +306,13 @@ async fn snapshot(
                 ids.insert(e.object_id);
             }
         }
-        sqlx::query_as("SELECT id,subject,issuer=? AS local,disabled_at FROM users WHERE id IN (SELECT value FROM json_each(?))")
-            .bind(LOCAL_ISSUER).bind(serde_json::to_string(&ids).unwrap()).fetch_all(&mut *tx).await?
+        sqlx::query_as(
+            "SELECT id,subject,username,issuer=? AS local,disabled_at FROM users WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(LOCAL_ISSUER)
+        .bind(serde_json::to_string(&ids).unwrap())
+        .fetch_all(&mut *tx)
+        .await?
     };
     if matches!(page.section, Section::All | Section::Users) {
         next.users = cursor(&mut users, limit, |u| u.id);
@@ -662,6 +676,7 @@ async fn pages_are_scoped_before_loading_targets() -> anyhow::Result<()> {
             Extension(Viewer {
                 id: Some(1),
                 subject: "one".into(),
+                username: None,
                 local: false,
                 admin,
             }),

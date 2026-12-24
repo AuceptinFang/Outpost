@@ -26,6 +26,7 @@ export type Report = {
 export type Account = {
   id: number;
   subject: string;
+  username?: string | null;
   local: boolean;
   disabled_at: number | null;
 };
@@ -58,6 +59,7 @@ export type Event = {
 export type Viewer = {
   id: number | null;
   subject: string;
+  username?: string | null;
   admin: boolean;
   local: boolean;
 };

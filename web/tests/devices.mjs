@@ -132,6 +132,7 @@ export async function testDevices({
     await page.locator("tbody").getByText("test-laptop").waitFor();
     const device = (await waitFor((s) => s.state === "synced")).config;
     assert.equal(device.subject, "alice");
+    assert.equal(device.username, "Alice");
     assert.deepEqual(device.gateway, {
       endpoint: gateway_endpoint,
       public_key: gateway_public_key,

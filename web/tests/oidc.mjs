@@ -13,9 +13,21 @@ try {
   context.on("weberror", (error) => errors.push(error.error()));
   context.setDefaultTimeout(4500);
   const users = [
-    { id: 1, subject: "alice", local: false, disabled_at: null },
-    { id: 2, subject: "b".repeat(64), local: false, disabled_at: null },
-    { id: 3, subject: "local", local: true, disabled_at: null },
+    {
+      id: 1,
+      subject: "sub-alice-001",
+      username: "alice",
+      local: false,
+      disabled_at: null,
+    },
+    {
+      id: 2,
+      subject: "b".repeat(64),
+      username: "admin-user",
+      local: false,
+      disabled_at: null,
+    },
+    { id: 3, subject: "local", username: null, local: true, disabled_at: null },
   ];
   const report = {
     id: 1,
@@ -175,7 +187,14 @@ try {
   assert(!(await page.getByRole("checkbox").isChecked()));
   assert(await button("保存规则").isDisabled());
   await button("取消").click();
+  assert.equal((await button("查看当前账号").textContent())?.trim(), "alice");
   await button("查看当前账号").click();
+  await page.getByRole("dialog").getByText("用户名", { exact: true }).waitFor();
+  await page.getByRole("dialog").getByText("alice", { exact: true }).waitFor();
+  await page
+    .getByRole("dialog")
+    .getByText("sub-alice-001", { exact: true })
+    .waitFor();
   await page.getByText("普通用户").waitFor();
   assert.equal(await button("作废全部口令").count(), 0);
   await button("关闭").click();
