@@ -25,8 +25,21 @@ export function Users({ data }: { data: Snapshot }) {
             empty="暂无用户"
             row={(u) => (
               <>
-                <TableCell className="max-w-80 truncate">
-                  <bdi title={user(u.id)}>{user(u.id)}</bdi>
+                <TableCell className="max-w-80">
+                  <bdi
+                    className="block truncate font-medium"
+                    title={user(u.id)}
+                  >
+                    {user(u.id)}
+                  </bdi>
+                  {u.username && (
+                    <bdi
+                      className="text-muted-foreground block truncate font-mono text-xs"
+                      title={u.subject}
+                    >
+                      {u.subject}
+                    </bdi>
+                  )}
                 </TableCell>
                 <TableCell>
                   <Badge

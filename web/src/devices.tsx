@@ -18,7 +18,15 @@ import {
   useWrite,
   useEndSession,
 } from "./api";
-import { Confirm, Facts, Failure, Modal, Records, useUser } from "./shared";
+import {
+  Confirm,
+  Facts,
+  Failure,
+  Modal,
+  Records,
+  accountHint,
+  useUser,
+} from "./shared";
 
 const platform = (id: string) =>
   ({ windows: "Windows", linux: "Linux", macos: "macOS" })[id] ?? id;
@@ -203,7 +211,14 @@ export function Devices({ data }: { data: Snapshot }) {
                 </TableCell>
                 {data.viewer.admin && (
                   <TableCell className="hide-sm max-w-48 truncate">
-                    <bdi title={user(d.user_id)}>{user(d.user_id)}</bdi>
+                    <bdi
+                      title={accountHint(
+                        data.users.find((u) => u.id === d.user_id),
+                        user(d.user_id),
+                      )}
+                    >
+                      {user(d.user_id)}
+                    </bdi>
                   </TableCell>
                 )}
                 <TableCell>

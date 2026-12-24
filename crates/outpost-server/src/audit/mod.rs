@@ -82,9 +82,18 @@ pub async fn report(
     if !targets.webhook && !targets.sls {
         return Ok(());
     }
-    type SavedReport = (i64, String, String, String, i64, i64, Option<i64>);
-    let (user_id, subject, reason, agreement, submitted_at, expires_at, invalidated_at): SavedReport =
-        sqlx::query_as("SELECT a.user_id,u.subject,a.reason,a.agreement_version,a.submitted_at,a.expires_at,a.invalidated_at
+    type SavedReport = (
+        i64,
+        String,
+        Option<String>,
+        String,
+        String,
+        i64,
+        i64,
+        Option<i64>,
+    );
+    let (user_id, subject, username, reason, agreement, submitted_at, expires_at, invalidated_at): SavedReport =
+        sqlx::query_as("SELECT a.user_id,u.subject,u.username,a.reason,a.agreement_version,a.submitted_at,a.expires_at,a.invalidated_at
                         FROM applications a JOIN users u ON a.user_id=u.id WHERE a.id=?")
             .bind(id).fetch_one(&mut *db).await?;
     let rows: Vec<(Vec<u8>, u8)> = sqlx::query_as(
@@ -107,7 +116,7 @@ pub async fn report(
     .await?;
     let event = json!({"event_id":format!("application-{id}-{action}"),"event":format!("application.{action}"),
         "occurred_at":invalidated_at.unwrap_or(submitted_at),"application_id":id,"user_id":user_id,"actor_id":actor_id,
-        "subject":subject,"reason":reason,"targets":blocks,"hosts":hosts,"agreement_version":agreement,
+        "subject":subject,"username":username,"reason":reason,"targets":blocks,"hosts":hosts,"agreement_version":agreement,
         "submitted_at":submitted_at,"expires_at":expires_at,"invalidated_at":invalidated_at});
     if targets.webhook {
         enqueue(db, "webhook", &event).await?;

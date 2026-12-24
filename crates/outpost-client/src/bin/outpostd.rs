@@ -527,6 +527,7 @@ mod tests {
             device_id: 1,
             tunnel_ip: None,
             subject: "alice".into(),
+            username: None,
             revision: 1,
             server_time: now(),
             scopes: vec![Scope {

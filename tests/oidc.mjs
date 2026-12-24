@@ -12,6 +12,7 @@ const pair = () => generateKeyPairSync("ec", { namedCurve: "P-256" });
 const keys = pair();
 const bad = pair();
 const codes = new Map();
+const accessTokens = new Map();
 const notifications = [];
 let base;
 const client = "fixture";
@@ -31,12 +32,23 @@ const idp = createServer(async (req, res) => {
       issuer,
       authorization_endpoint: issuer + "authorize",
       token_endpoint: issuer + "token",
+      userinfo_endpoint: issuer + "userinfo",
       jwks_uri: issuer + "keys",
       response_types_supported: ["code"],
       subject_types_supported: ["public"],
       id_token_signing_alg_values_supported: ["ES256"],
       code_challenge_methods_supported: ["S256"],
     });
+  if (req.url === "/oidc/userinfo" && req.method === "GET") {
+    const auth = req.headers.authorization ?? "";
+    const token = auth.startsWith("Bearer ") ? auth.slice(7) : "";
+    const profile = accessTokens.get(token);
+    if (!profile) {
+      res.writeHead(401);
+      return res.end();
+    }
+    return reply(profile);
+  }
   if (req.url === "/oidc/keys")
     return reply({
       keys: [
@@ -55,7 +67,7 @@ const idp = createServer(async (req, res) => {
       return res.end();
     }
     const code = randomUUID();
-    codes.set(code, { params, sub: "alice" });
+    codes.set(code, { params, sub: "alice", username: "Alice" });
     res.writeHead(302, {
       Location:
         base +
@@ -84,7 +96,7 @@ const idp = createServer(async (req, res) => {
     res.writeHead(400);
     return reply({ error: "invalid_grant" });
   }
-  const { params, sub, error } = pending;
+  const { params, sub, error, username, viaUserInfo } = pending;
   assert.equal(form.get("grant_type"), "authorization_code");
   assert.equal(form.get("redirect_uri"), base + "/auth/callback");
   assert.equal(
@@ -100,6 +112,7 @@ const idp = createServer(async (req, res) => {
     exp: now + 600,
     nonce: params.get("nonce"),
   };
+  if (username && !viaUserInfo) claims.preferred_username = username;
   if (error === "expired") claims.exp = now - 120;
   if (error === "audience") claims.aud = "other";
   if (error === "issuer") claims.iss = "https://other.invalid/";
@@ -110,8 +123,12 @@ const idp = createServer(async (req, res) => {
     key: (error === "signature" ? bad : keys).privateKey,
     dsaEncoding: "ieee-p1363",
   });
+  const accessToken = randomUUID();
+  if (viaUserInfo && username) {
+    accessTokens.set(accessToken, { sub, preferred_username: username });
+  }
   reply({
-    access_token: randomUUID(),
+    access_token: accessToken,
     token_type: "Bearer",
     id_token: data + "." + signature.toString("base64url"),
   });
@@ -160,7 +177,7 @@ function cookie(res, name) {
   assert(value && /HttpOnly/i.test(value) && /SameSite=Lax/i.test(value));
   return value.split(";")[0];
 }
-async function login(sub, error = "") {
+async function login(sub, error = "", opts = {}) {
   const start = await request("/auth/login");
   assert.equal(start.status, 303);
   const browser = cookie(start, "outpost_login");
@@ -170,10 +187,10 @@ async function login(sub, error = "") {
   assert(browser.length < 2048);
   const params = new URL(start.headers.get("location")).searchParams;
   assert.equal(params.get("code_challenge_method"), "S256");
-  assert.equal(params.get("scope"), "openid");
+  assert.equal(params.get("scope"), "openid profile");
   assert(params.get("nonce") && params.get("state"));
   const code = randomUUID();
-  codes.set(code, { params, sub, error });
+  codes.set(code, { params, sub, error, ...opts });
   const query = new URLSearchParams({
     code,
     state: error === "state" ? "wrong" : params.get("state"),
@@ -313,15 +330,20 @@ try {
     "signature",
   ])
     await login("other", err);
-  let alice = await login("alice");
-  const admin = await login("admin");
+  let alice = await login("alice", "", { username: "Alice" });
+  const admin = await login("admin", "", {
+    username: "Admin",
+    viaUserInfo: true,
+  });
   assert.equal((await request("/api/v1/audit")).status, 401);
   assert.equal((await request("/api/v1/audit", alice)).status, 403);
   assert.equal((await request("/api/v1/audit", admin)).status, 200);
   const user = await snapshot(alice);
   assert.equal(user.viewer.admin, false);
+  assert.equal(user.viewer.username, "Alice");
   assert.equal(user.users.length, 1);
   assert.equal(user.users[0].subject, "alice");
+  assert.equal(user.users[0].username, "Alice");
   assert.equal((await request("/api/v1/overview", alice)).status, 403);
   assert.equal(
     (await request("/api/v1/settings", alice, "PUT", user.settings)).status,
@@ -342,11 +364,13 @@ try {
     accepted_version: "v1",
   });
   assert.equal(submit.status, 204);
-  const other = await login("bob");
+  // Two distinct subjects may share the same non-unique username.
+  const other = await login("bob", "", { username: "Alice" });
   assert.deepEqual((await snapshot(other)).applications, []);
   const all = await snapshot(admin);
   assert.equal(all.users.length, 3);
   assert.equal(all.viewer.admin, true);
+  assert.equal(all.viewer.username, "Admin");
   assert.equal(all.applications[0].user_id, user.viewer.id);
   assert.equal(all.events[0].actor_id, user.viewer.id);
   assert.deepEqual((await snapshot(alice)).events, []);
@@ -451,6 +475,7 @@ try {
   assert.equal(revoked()?.actor_id, all.viewer.id);
   assert.equal(revoked().user_id, user.viewer.id);
   assert.equal(revoked().subject, "alice");
+  assert.equal(revoked().username, "Alice");
   const status = (token, id, disabled) =>
     request("/api/v1/users/" + id + "/status", token, "PUT", { disabled });
   assert.equal((await status(admin, all.viewer.id, true)).status, 403);
@@ -460,8 +485,12 @@ try {
   await login("alice", "disabled");
   assert.equal((await status(admin, user.viewer.id, false)).status, 204);
   assert.equal((await request("/api/v1/console", alice)).status, 401);
-  const again = await login("alice");
-  assert.equal((await snapshot(again)).viewer.id, user.viewer.id);
+  // Changing username at the IdP updates the display name while preserving identity.
+  const again = await login("alice", "", { username: "alice-renamed" });
+  const renamed = await snapshot(again);
+  assert.equal(renamed.viewer.id, user.viewer.id);
+  assert.equal(renamed.viewer.subject, "alice");
+  assert.equal(renamed.viewer.username, "alice-renamed");
   assert.equal((await request("/auth/logout", again, "POST")).status, 204);
   assert.equal((await request("/api/v1/console", again)).status, 401);
   const exit = once(server, "exit");

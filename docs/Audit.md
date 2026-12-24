@@ -20,7 +20,7 @@ OUTPOST_SLS_ACCESS_KEY_SECRET_FILE=/run/credentials/outpost-server.service/sls-s
 # OUTPOST_SLS_SECURITY_TOKEN_FILE=/run/credentials/outpost-server.service/sls-token
 ```
 
-公网和内网目标均需 HTTPS，只有本机回环 IP 允许 HTTP。服务不会跟随重定向。配置不完整、文件缺失或目标地址无效会导致启动失败。不要把含凭据的 URL 和密钥写进仓库、浏览器或客户端。给 SLS 写入身份分配目标 Logstore 的最小写权限。报备原因、账号标识与访问目标属于敏感数据，请限制接收端访问和保留时间。
+公网和内网目标均需 HTTPS，只有本机回环 IP 允许 HTTP。服务不会跟随重定向。配置不完整、文件缺失或目标地址无效会导致启动失败。不要把含凭据的 URL 和密钥写进仓库、浏览器或客户端。给 SLS 写入身份分配目标 Logstore 的最小写权限。报备原因、账号标识、显示名与访问目标属于敏感数据，请限制接收端访问和保留时间。
 
 ## 投递语义
 
@@ -30,7 +30,7 @@ OUTPOST_SLS_ACCESS_KEY_SECRET_FILE=/run/credentials/outpost-server.service/sls-s
 | `application.revoked` | Webhook、SLS | 手动撤销后的快照，包含撤销时间 |
 | `traffic.delta` | SLS | 每批新增加的双向包数和 IP 字节数 |
 
-报备快照包含 `event_id`、`event`、`occurred_at`、`application_id`、`actor_id`、`user_id`、`subject`、`targets`、`hosts`、`reason`、`agreement_version`、`submitted_at`、`expires_at` 和 `invalidated_at`。`actor_id` 是操作人，`user_id` 和 `subject` 始终指提交人。管理员代撤时，这两个用户 ID 不同。时间使用 Unix 秒。域名保存在 hosts，实际授权的网段和解析结果保存在 targets。自然过期由 expires_at 表示。
+报备快照包含 `event_id`、`event`、`occurred_at`、`application_id`、`actor_id`、`user_id`、`subject`、`username`、`targets`、`hosts`、`reason`、`agreement_version`、`submitted_at`、`expires_at` 和 `invalidated_at`。`actor_id` 是操作人，`user_id`、`subject` 和 `username` 始终指提交人（`username` 为最近一次成功获取到的用户名，可能为空、沿用上次结果或变更）。管理员代撤时，这两个用户 ID 不同。时间使用 Unix 秒。域名保存在 hosts，实际授权的网段和解析结果保存在 targets。自然过期由 expires_at 表示。
 
 Webhook 向配置的地址 POST JSON，每个事件一个请求。接收端用 `Idempotency-Key` 去重，返回 2xx 表示成功。建议配置签名密钥。接收端按以下步骤验签。
 

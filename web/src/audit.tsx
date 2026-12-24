@@ -8,7 +8,7 @@ import {
   TableCell,
 } from "@lexmount.com/abyss-ui";
 import { api, date, type Snapshot } from "./api";
-import { Records, useUser } from "./shared";
+import { Records, accountHint, useUser } from "./shared";
 
 type AuditResponse = {
   targets: { webhook: boolean; sls: boolean };
@@ -30,6 +30,12 @@ type AuditResponse = {
 
 export function Audit({ data }: { data: Snapshot }) {
   const user = useUser(data);
+  const accounts = new Map(data.users.map((u) => [u.id, u]));
+  const nameCounts = new Map<string, number>();
+  for (const u of data.users) {
+    const name = user(u.id);
+    nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+  }
   const [action, setAction] = useState("");
   const [owner, setOwner] = useState("");
   const [ip, setIp] = useState("");
@@ -111,11 +117,18 @@ export function Audit({ data }: { data: Snapshot }) {
               onChange={(e) => setOwner(e.target.value)}
             >
               <option value="">全部用户</option>
-              {data.users.map((u) => (
-                <option key={u.id} value={u.id}>
-                  {user(u.id)}
-                </option>
-              ))}
+              {data.users.map((u) => {
+                const name = user(u.id);
+                const label =
+                  (nameCounts.get(name) ?? 0) > 1 && !u.local
+                    ? `${name} (${u.subject.length > 12 ? u.subject.slice(0, 8) + "…" : u.subject})`
+                    : name;
+                return (
+                  <option key={u.id} value={u.id}>
+                    {label}
+                  </option>
+                );
+              })}
             </select>
             <Input
               className="w-44"
@@ -155,7 +168,14 @@ export function Audit({ data }: { data: Snapshot }) {
                     </span>
                   </TableCell>
                   <TableCell className="hide-sm max-w-44 truncate">
-                    <bdi title={user(f.user_id)}>{user(f.user_id)}</bdi>
+                    <bdi
+                      title={accountHint(
+                        accounts.get(f.user_id),
+                        user(f.user_id),
+                      )}
+                    >
+                      {user(f.user_id)}
+                    </bdi>
                   </TableCell>
                   <TableCell>
                     {f.dest_ip === "0.0.0.0" ? (

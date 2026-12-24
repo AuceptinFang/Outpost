@@ -67,6 +67,8 @@ pub struct DeviceConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tunnel_ip: Option<String>,
     pub subject: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
     pub revision: i64,
     pub server_time: i64,
     pub scopes: Vec<Scope>,

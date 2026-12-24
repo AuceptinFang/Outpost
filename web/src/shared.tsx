@@ -14,12 +14,24 @@ import {
   TableHeader,
   TableRow,
 } from "@lexmount.com/abyss-ui";
-import { type Snapshot, message } from "./api";
+import { type Account, type Snapshot, message } from "./api";
+
+export function accountName(
+  u: { local?: boolean; username?: string | null; subject: string },
+  legacyName: string,
+) {
+  return u.local ? legacyName : u.username || u.subject;
+}
+
+export function accountHint(u: Account | undefined, fallback: string) {
+  if (!u || u.local || !u.username) return fallback;
+  return `${u.username} (${u.subject})`;
+}
 
 export function useUser(data: Snapshot) {
   const legacyName = data.viewer.local ? "本机管理员" : "历史账号";
   const names = new Map(
-    data.users.map((u) => [u.id, u.local ? legacyName : u.subject]),
+    data.users.map((u) => [u.id, accountName(u, legacyName)]),
   );
   return (id: number) => names.get(id) ?? "#" + id;
 }

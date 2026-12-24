@@ -252,7 +252,11 @@ fn print_status(s: Status) -> Result<()> {
             "设备 #{}  {}   账号 {}   策略变更时同步",
             c.device_id,
             s.name.unwrap_or_default(),
-            c.subject.escape_debug(),
+            c.username
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .unwrap_or(c.subject.as_str())
+                .escape_debug(),
         );
         if let Some(gateway) = c.gateway {
             println!("出口地址  {}", gateway.endpoint);

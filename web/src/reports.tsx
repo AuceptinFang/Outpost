@@ -30,6 +30,7 @@ import {
   Hint,
   Modal,
   Records,
+  accountHint,
   useUser,
 } from "./shared";
 
@@ -49,6 +50,7 @@ export function Reports({
   history?: boolean;
 }) {
   const user = useUser(data);
+  const accounts = new Map(data.users.map((u) => [u.id, u]));
   const owners = history && data.viewer.admin && !data.viewer.local;
   const applications =
     owners || data.viewer.local
@@ -93,7 +95,9 @@ export function Reports({
           ...entries(r),
           ...r.targets,
           r.reason,
-          owners ? user(r.user_id) : "",
+          ...(owners
+            ? [user(r.user_id), accounts.get(r.user_id)?.subject ?? ""]
+            : []),
         ].some((s) => s.toLowerCase().includes(q))),
   );
   const head: Column[] = [
@@ -194,7 +198,14 @@ export function Reports({
                       </TableCell>
                       {owners && (
                         <TableCell className="hide-sm max-w-40 truncate">
-                          <bdi title={user(r.user_id)}>{user(r.user_id)}</bdi>
+                          <bdi
+                            title={accountHint(
+                              accounts.get(r.user_id),
+                              user(r.user_id),
+                            )}
+                          >
+                            {user(r.user_id)}
+                          </bdi>
                         </TableCell>
                       )}
                       <TableCell className="hide-sm max-w-72 truncate">
@@ -428,8 +439,20 @@ function Details({
     ["提交时间", date(r.submitted_at)],
     ["到期时间", date(r.expires_at)],
   ];
-  if (data.viewer.admin)
-    rows.splice(1, 0, ["提交人", <bdi>{user(r.user_id)}</bdi>]);
+  if (data.viewer.admin) {
+    const owner = data.users.find((u) => u.id === r.user_id);
+    rows.splice(1, 0, [
+      "提交人",
+      <span>
+        <bdi>{user(r.user_id)}</bdi>
+        {owner && !owner.local && owner.username && (
+          <span className="text-muted-foreground block font-mono text-xs">
+            {owner.subject}
+          </span>
+        )}
+      </span>,
+    ]);
+  }
   if (r.invalidated_at) rows.push(["撤销时间", date(r.invalidated_at)]);
   rows.push(["承诺版本", r.agreement_version]);
   return (

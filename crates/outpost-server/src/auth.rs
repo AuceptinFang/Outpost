@@ -12,8 +12,12 @@ use axum_extra::extract::cookie::{Cookie, CookieJar, Key, PrivateCookieJar, Same
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use openidconnect::{
     AuthorizationCode, ClientId, ClientSecret, CsrfToken, EndpointMaybeSet, EndpointNotSet,
-    EndpointSet, IssuerUrl, Nonce, PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenResponse,
-    core::{CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata},
+    EndpointSet, IssuerUrl, Nonce, OAuth2TokenResponse, PkceCodeChallenge, PkceCodeVerifier,
+    RedirectUrl, Scope, TokenResponse,
+    core::{
+        CoreAuthenticationFlow, CoreClient, CoreJwsSigningAlgorithm, CoreProviderMetadata,
+        CoreUserInfoClaims,
+    },
     reqwest,
 };
 use serde::{Deserialize, Serialize};
@@ -127,6 +131,7 @@ pub struct Auth {
 pub struct Viewer {
     pub id: Option<i64>,
     pub subject: String,
+    pub username: Option<String>,
     pub admin: bool,
     pub local: bool,
 }
@@ -213,7 +218,10 @@ impl Auth {
                 && metadata
                     .token_endpoint()
                     .is_some_and(|u| trusted_url(u.url()))
-                && trusted_url(metadata.jwks_uri().url()),
+                && trusted_url(metadata.jwks_uri().url())
+                && metadata
+                    .userinfo_endpoint()
+                    .is_none_or(|u| trusted_url(u.url())),
             "insecure provider endpoint"
         );
         ensure!(
@@ -362,15 +370,20 @@ async fn authenticate(
         let Some(cookie) = jar.get(SESSION) else {
             return unauthorized();
         };
-        let row:Result<Option<(i64,String,Option<i64>)>,_>=sqlx::query_as(
-            "SELECT u.id,u.subject,u.disabled_at FROM console_sessions s JOIN users u ON u.id=s.user_id
-             WHERE s.digest=? AND s.expires_at>unixepoch() AND u.issuer=?")
-            .bind(digest(cookie.value())).bind(&p.issuer).fetch_optional(&auth.pool).await;
+        let row: Result<Option<(i64, String, Option<String>, Option<i64>)>, _> = sqlx::query_as(
+            "SELECT u.id,u.subject,u.username,u.disabled_at FROM console_sessions s JOIN users u ON u.id=s.user_id
+             WHERE s.digest=? AND s.expires_at>unixepoch() AND u.issuer=?",
+        )
+        .bind(digest(cookie.value()))
+        .bind(&p.issuer)
+        .fetch_optional(&auth.pool)
+        .await;
         match row {
-            Ok(Some((id, subject, None))) => Viewer {
+            Ok(Some((id, subject, username, None))) => Viewer {
                 id: Some(id),
                 admin: p.admins.contains(&subject),
                 subject,
+                username,
                 local: false,
             },
             Ok(Some(_)) => return (StatusCode::FORBIDDEN, "forbidden").into_response(),
@@ -383,6 +396,7 @@ async fn authenticate(
             admin: true,
             local: true,
             subject: "local".to_owned(),
+            username: None,
         }
     };
     if !viewer.admin && req.uri().path() == "/api/v1/overview" {
@@ -431,6 +445,7 @@ fn start_oidc(p: &Provider, landing: Landing) -> Response {
             CsrfToken::new_random,
             Nonce::new_random,
         )
+        .add_scope(Scope::new("profile".into()))
         .set_pkce_challenge(challenge)
         .url();
     let flow = Flow {
@@ -717,6 +732,23 @@ async fn callback(
     (jar.add(cookie), Redirect::to(&location)).into_response()
 }
 
+fn normalize_username(raw: &str) -> Option<String> {
+    let clean = raw.trim();
+    (!clean.is_empty() && clean.chars().count() <= 256 && !clean.chars().any(char::is_control))
+        .then(|| clean.to_owned())
+}
+
+fn extract_username(
+    preferred_username: Option<&str>,
+    nickname: Option<&str>,
+    name: Option<&str>,
+) -> Option<String> {
+    [preferred_username, nickname, name]
+        .into_iter()
+        .flatten()
+        .find_map(normalize_username)
+}
+
 async fn establish(
     pool: &SqlitePool,
     p: &Provider,
@@ -732,7 +764,6 @@ async fn establish(
         .set_pkce_verifier(pkce_verifier)
         .request_async(&p.http)
         .await?;
-    drop(permit);
     let verifier = p
         .client
         .id_token_verifier()
@@ -749,16 +780,47 @@ async fn establish(
     );
     let subject = claims.subject().as_str();
     ensure!(!subject.trim().is_empty(), "missing sub");
+    let mut username = extract_username(
+        claims.preferred_username().map(|u| u.as_str()),
+        claims
+            .nickname()
+            .and_then(|n| n.get(None))
+            .map(|n| n.as_str()),
+        claims.name().and_then(|n| n.get(None)).map(|n| n.as_str()),
+    );
+    if username.is_none()
+        && let Ok(request) = p.client.user_info(
+            tokens.access_token().clone(),
+            Some(claims.subject().clone()),
+        )
+    {
+        let info: Result<CoreUserInfoClaims, _> = request.request_async(&p.http).await;
+        if let Ok(info) = info {
+            username = extract_username(
+                info.preferred_username().map(|u| u.as_str()),
+                info.nickname()
+                    .and_then(|n| n.get(None))
+                    .map(|n| n.as_str()),
+                info.name().and_then(|n| n.get(None)).map(|n| n.as_str()),
+            );
+        }
+    }
+    drop(permit);
     let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM console_sessions WHERE expires_at<=unixepoch() OR digest=?")
         .bind(old)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("INSERT INTO users(issuer,subject) VALUES(?,?) ON CONFLICT DO NOTHING")
-        .bind(&p.issuer)
-        .bind(subject)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO users(issuer,subject,username) VALUES(?,?,?)
+         ON CONFLICT(issuer,subject) DO UPDATE SET username=COALESCE(excluded.username,users.username)
+         WHERE users.disabled_at IS NULL",
+    )
+    .bind(&p.issuer)
+    .bind(subject)
+    .bind(&username)
+    .execute(&mut *tx)
+    .await?;
     let id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM users WHERE issuer=? AND subject=? AND disabled_at IS NULL",
     )
@@ -916,5 +978,23 @@ mod tests {
             Err(StatusCode::TOO_MANY_REQUESTS)
         );
         assert!(insert_cli_grant(&mut entries, "other".into(), grant(2)).is_ok());
+    }
+
+    #[test]
+    fn extracts_display_username_by_priority_and_filters_invalid_values() {
+        assert_eq!(
+            extract_username(Some(" alice "), Some("nick"), Some("Alice Wang")).as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            extract_username(Some("  "), Some("nick"), Some("Alice Wang")).as_deref(),
+            Some("nick")
+        );
+        assert_eq!(
+            extract_username(None, Some("bad\nname"), Some("张三")).as_deref(),
+            Some("张三")
+        );
+        let too_long = "a".repeat(257);
+        assert_eq!(extract_username(Some(&too_long), None, None), None);
     }
 }

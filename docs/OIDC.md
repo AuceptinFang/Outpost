@@ -68,7 +68,7 @@ location = /auth/callback {
 
 ## 会话
 
-使用授权码、PKCE S256、state 和 nonce。服务启动时加载发现文档及 JWKS，ES256 签名密钥轮换后需要重启。身份键为 issuer 与 sub。
+使用授权码、PKCE S256、state 和 nonce，请求 `openid profile` 范围。服务启动时加载发现文档及 JWKS，ES256 签名密钥轮换后需要重启。身份键为 issuer 与 sub（不可变唯一标识），界面展示优先使用 `preferred_username`（依次回退到 `nickname`、`name` 与 UserInfo 端点，均缺失时显示 sub），每次登录时尝试刷新，未获取到时保留上次结果。
 
 临时登录 Cookie 使用进程启动时随机生成的密钥加密并验证完整性，保存 state、nonce、PKCE verifier、登录后去向和过期时间。Cookie 的路径为 `/auth/callback`，有效期 5 分钟。回调校验 Cookie、state 和过期时间。旧标签页的回调无法清除新登录的 Cookie。服务重启后需要重新发起尚未完成的登录。多进程部署时，登录入口和回调需路由到同一进程。
 

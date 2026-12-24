@@ -1,6 +1,6 @@
 import { Card, CardContent, TableCell } from "@lexmount.com/abyss-ui";
 import { type Event, type Snapshot, date } from "./api";
-import { Records, useUser } from "./shared";
+import { Records, accountHint, useUser } from "./shared";
 
 const actions: Record<Event["action"], string> = {
   device_added: "绑定设备",
@@ -15,6 +15,7 @@ const actions: Record<Event["action"], string> = {
 
 export function Log({ data }: { data: Snapshot }) {
   const user = useUser(data);
+  const accounts = new Map(data.users.map((u) => [u.id, u]));
   const actors = !data.viewer.local;
   const object = (e: Event) =>
     e.action.startsWith("device_")
@@ -42,7 +43,14 @@ export function Log({ data }: { data: Snapshot }) {
                 <TableCell>{date(e.occurred_at)}</TableCell>
                 {actors && (
                   <TableCell className="hide-sm max-w-48 truncate">
-                    <bdi title={user(e.actor_id)}>{user(e.actor_id)}</bdi>
+                    <bdi
+                      title={accountHint(
+                        accounts.get(e.actor_id),
+                        user(e.actor_id),
+                      )}
+                    >
+                      {user(e.actor_id)}
+                    </bdi>
                   </TableCell>
                 )}
                 <TableCell>{actions[e.action]}</TableCell>
