@@ -123,7 +123,7 @@ def verify():
             mac = hmac.new(b"test-key", ts + b"." + body, "sha256").hexdigest()
             assert headers["X-Outpost-Signature"] == "sha256=" + mac
             event = json.loads(body)
-            assert event["event_id"] == headers["Idempotency-Key"]
+            assert headers["Idempotency-Key"] == event["event"].replace(".", "-1-")
             assert event["targets"] == ["192.0.2.88/32"]
             assert event["reason"] == "审计测试"
             assert (event["invalidated_at"] is None) == (
@@ -261,13 +261,14 @@ with (
         with sqlite3.connect(db_path) as db:
             db.execute("UPDATE audit_sls_pending SET due_at=unixepoch()")
         wait(lambda: audit()["retrying"] == 6)
-        flow_sql = "SELECT payload FROM audit_outbox WHERE event_id LIKE 'flow-%' ORDER BY id"
+        flow_sql = "SELECT event_id, payload FROM audit_outbox WHERE event_id LIKE 'flow-%' ORDER BY id"
         with sqlite3.connect(db_path) as db:
             frozen = db.execute(flow_sql).fetchall()
-        events = [json.loads(payload) for (payload,) in frozen]
+        flow_ids = {event_id for event_id, _ in frozen}
+        events = [json.loads(payload) for _, payload in frozen]
         assert len(events) == 2 and {e["action"] for e in events} == {"allow", "deny"}
         batch_key = base64.urlsafe_b64encode(first.to_bytes(16, "big")).decode().rstrip("=")
-        assert {e["event_id"] for e in events} == {f"flow-{batch_key}-0", f"flow-{batch_key}-1"}
+        assert flow_ids == {f"flow-{batch_key}-0", f"flow-{batch_key}-1"}
         assert all(
             e["event"] == "traffic.delta" and e["window_start"] == start_at
             and e["window_seconds"] == 1200 and e["packets"] == 480
@@ -279,7 +280,7 @@ with (
         with sqlite3.connect(db_path) as db:
             assert db.execute(flow_sql).fetchall() == frozen
             late_ids = {row[0] for row in db.execute("SELECT event_id FROM audit_sls_pending")}
-            assert len(late_ids) == 2 and late_ids.isdisjoint(e["event_id"] for e in events)
+            assert len(late_ids) == 2 and late_ids.isdisjoint(flow_ids)
             assert db.execute(
                 "SELECT packets, bytes FROM audit_sls_pending"
             ).fetchall() == [(2, 120)] * 2

@@ -237,7 +237,7 @@ async fn queue_windows(pool: &SqlitePool) -> Result<()> {
     sqlx::query(
         "INSERT INTO audit_outbox(sink,event_id,payload)
          SELECT 'sls',p.event_id,json_object(
-            'event_id',p.event_id,'event','traffic.delta',
+            'event','traffic.delta',
             'window_start',f.window_start,'window_seconds',f.window_seconds,
             'user_id',f.user_id,'dest_ip',f.dest_ip,'action',f.action,
             'packets',p.packets,'bytes',p.bytes)
@@ -386,7 +386,7 @@ mod tests {
         let data = Event {
             id: 1,
             event_id: "f1".into(),
-            payload: r#"{"event_id":"f1","action":"deny","packets":42}"#.into(),
+            payload: r#"{"action":"deny","packets":42}"#.into(),
             attempts: 0,
         };
         let req = sink.request(&Client::new(), &[data])?.build()?;

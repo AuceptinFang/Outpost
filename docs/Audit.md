@@ -30,7 +30,7 @@ OUTPOST_SLS_ACCESS_KEY_SECRET_FILE=/run/credentials/outpost-server.service/sls-s
 | `application.revoked` | Webhook、SLS | 手动撤销后的快照，包含撤销时间 |
 | `traffic.delta` | SLS | 每批新增加的双向包数和 IP 字节数 |
 
-报备快照包含 `event_id`、`event`、`occurred_at`、`application_id`、`actor_id`、`user_id`、`subject`、`username`、`targets`、`hosts`、`reason`、`agreement_version`、`submitted_at`、`expires_at` 和 `invalidated_at`。`actor_id` 是操作人，`user_id`、`subject` 和 `username` 始终指提交人（`username` 为最近一次成功获取到的用户名，可能为空、沿用上次结果或变更）。管理员代撤时，这两个用户 ID 不同。时间使用 Unix 秒。域名保存在 hosts，实际授权的网段和解析结果保存在 targets。自然过期由 expires_at 表示。
+报备快照包含 `event`、`occurred_at`、`application_id`、`actor_id`、`user_id`、`subject`、`username`、`targets`、`hosts`、`reason`、`agreement_version`、`submitted_at`、`expires_at` 和 `invalidated_at`。`actor_id` 是操作人，`user_id`、`subject` 和 `username` 始终指提交人（`username` 为最近一次成功获取到的用户名，可能为空、沿用上次结果或变更）。管理员代撤时，这两个用户 ID 不同。时间使用 Unix 秒。域名保存在 hosts，实际授权的网段和解析结果保存在 targets。自然过期由 expires_at 表示。
 
 Webhook 向配置的地址 POST JSON，每个事件一个请求。接收端用 `Idempotency-Key` 去重，返回 2xx 表示成功。建议配置签名密钥。接收端按以下步骤验签。
 
@@ -38,7 +38,7 @@ Webhook 向配置的地址 POST JSON，每个事件一个请求。接收端用 `
 2. 将时间戳原文、一个英文句点和原始 JSON 字节依次拼接，用共享密钥计算 HMAC-SHA256。
 3. 把结果的小写十六进制字符串加上 `sha256=` 前缀，与 `X-Outpost-Signature` 做恒定时间比较。
 
-SLS 使用 [PutLogs](https://www.alibabacloud.com/help/en/sls/developer-reference/api-sls-2020-12-30-putlogs) 的负载均衡写入路径，使用阿里云 Rust SDK 的 Protobuf 编码、签名组件和 LZ4 块压缩。Source 为 `outpost`，Topic 为 `audit`。日志时间是投递时间，事件时间以 occurred_at 或 window_start 为准。Logstore 中为需要检索的字段配置索引，包数、字节数和时间字段建议使用 long。先按 event_id 去重，再按以下维度累加 packets 和 bytes，避免重试导致重复统计。
+SLS 使用 [PutLogs](https://www.alibabacloud.com/help/en/sls/developer-reference/api-sls-2020-12-30-putlogs) 的负载均衡写入路径，使用阿里云 Rust SDK 的 Protobuf 编码、签名组件和 LZ4 块压缩。Source 为 `outpost`，Topic 为 `audit`。日志时间是投递时间，事件时间以 occurred_at 或 window_start 为准。Logstore 中为需要检索的字段配置索引，包数、字节数和时间字段建议使用 long。按以下维度累加 packets 和 bytes，投递重试可能造成少量重复。
 
 ```text
 window_start, window_seconds, user_id, dest_ip, action
@@ -46,9 +46,7 @@ window_start, window_seconds, user_id, dest_ip, action
 
 出口每 5 秒更新本地统计。SLS 的 `traffic.delta` 按上面的维度汇总，沿用「设置」中的流量审计窗口，默认 20 分钟。窗口结束后等待 10 秒，收齐最后几秒的增量再投递。每组通常只发一条日志，多个分组合并到同一个请求，每批最多 512 条。没有流量时不发空日志。报备提交和撤销仍立即入队。
 
-「待投递」包含 SQLite 中正在累计的分组。只累计启用 SLS 期间收到的增量，重启后继续累计。分组进入发送队列后，重试沿用原内容和 `event_id`。此后收到的迟到增量沿用原来的 `window_start`，在下一个窗口结束后用新的 `event_id` 补发。
-
-流量 `event_id` 保留 `flow-` 前缀和行号。新版本把中间的 128 位批次 ID 从 32 个十六进制字符改为 22 个区分大小写的 Base64URL 字符，每条少 10 字节。已入队事件保持原样。消费端应按完整字符串区分大小写去重，兼容新旧两种格式。
+「待投递」包含 SQLite 中正在累计的分组。只累计启用 SLS 期间收到的增量，重启后继续累计。分组进入发送队列后，重试沿用原内容。此后收到的迟到增量沿用原来的 `window_start`，在下一个窗口结束后补发。
 
 报备和待投递事件在同一个 SQLite 事务中提交。两个目的地独立重试，延时从 1 秒递增到最多 5 分钟，单次请求超时 8 秒。远端成功后本地未收到响应可能导致重复投递，失败重试也可能改变到达顺序。保留期内会持续尝试，成功后删除对应队列项。更换接收端前请确认已清空旧队列，避免积压数据送往新目标。
 
@@ -60,7 +58,7 @@ window_start, window_seconds, user_id, dest_ip, action
 | --- | --- |
 | 只留存，另行导出分析 | 无需检索时可不开索引 |
 | 按事件、用户、目标 IP 和放行结果查原文 | 使用[四字段检索模板](sls-audit-keys.json)，保留完整日志，关闭全文索引和自动添加字段 |
-| 在 SLS 中去重并统计流量 | 在模板上添加区分大小写且不分词的 `event_id`（text），以及 `window_start`、`window_seconds`、`packets`、`bytes`（long）。把参与 SQL 分析的字段的 `doc_value` 设为 `true` |
+| 在 SLS 中统计流量 | 在模板上添加 `window_start`、`window_seconds`、`packets`、`bytes`（long）。把参与 SQL 分析的字段的 `doc_value` 设为 `true` |
 
 ### 配置专用 Logstore
 
@@ -73,7 +71,7 @@ python3 scripts/sls_audit.py --offline --region cn-hangzhou \
 
 脚本针对只检索原文的专用库。新库使用标准型、1 个初始 Shard 和[按使用功能计费](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-updatelogstoremeteringmode)。已有库保留总天数、分片数量和已有的分层策略。原先全部热存储且超过 7 天的库改为[前 7 天热存储，余下低频存储](https://help.aliyun.com/zh/sls/developer-reference/api-sls-2020-12-30-updatelogstore)。
 
-**应用时会切换计费模式并用四字段模板替换已有索引**，关闭全文和扫描索引。先核对告警、仪表盘及 SQL 依赖。需要在 SLS 做去重统计的库请按上表单独配置。报备和流量共用一个库，两类日志都会受影响。
+**应用时会切换计费模式并用四字段模板替换已有索引**，关闭全文和扫描索引。先核对告警、仪表盘及 SQL 依赖。需要在 SLS 做流量统计的库请按上表单独配置。报备和流量共用一个库，两类日志都会受影响。
 
 在线使用已有 Project。管理环境通过环境变量提供 `ALIBABA_CLOUD_ACCESS_KEY_ID`、`ALIBABA_CLOUD_ACCESS_KEY_SECRET`，使用 STS 时另设 `ALIBABA_CLOUD_SECURITY_TOKEN`。管理身份需要读写目标库、索引和计费模式的权限。Outpost 运行身份仍只授予写入权限。设置实际的 `REGION`、`PROJECT` 和 `LOGSTORE` 后，用 uv 运行带有 SDK 依赖的脚本。
 

@@ -60,10 +60,15 @@ pub fn start(
     Ok(targets)
 }
 
-async fn enqueue(db: &mut SqliteConnection, sink: &str, event: &Value) -> Result<(), sqlx::Error> {
+async fn enqueue(
+    db: &mut SqliteConnection,
+    sink: &str,
+    event_id: &str,
+    event: &Value,
+) -> Result<(), sqlx::Error> {
     sqlx::query("INSERT INTO audit_outbox(sink,event_id,payload) VALUES (?,?,?)")
         .bind(sink)
-        .bind(event["event_id"].as_str())
+        .bind(event_id)
         .bind(event.to_string())
         .execute(db)
         .await?;
@@ -114,15 +119,16 @@ pub async fn report(
     .bind(id)
     .fetch_all(&mut *db)
     .await?;
-    let event = json!({"event_id":format!("application-{id}-{action}"),"event":format!("application.{action}"),
+    let event_id = format!("application-{id}-{action}");
+    let event = json!({"event":format!("application.{action}"),
         "occurred_at":invalidated_at.unwrap_or(submitted_at),"application_id":id,"user_id":user_id,"actor_id":actor_id,
         "subject":subject,"username":username,"reason":reason,"targets":blocks,"hosts":hosts,"agreement_version":agreement,
         "submitted_at":submitted_at,"expires_at":expires_at,"invalidated_at":invalidated_at});
     if targets.webhook {
-        enqueue(db, "webhook", &event).await?;
+        enqueue(db, "webhook", &event_id, &event).await?;
     }
     if targets.sls {
-        enqueue(db, "sls", &event).await?;
+        enqueue(db, "sls", &event_id, &event).await?;
     }
     Ok(())
 }
